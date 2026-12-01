@@ -8,6 +8,26 @@ Version 3.2.0 adds command readback verification to the learned-key recovery and
 bounded diagnostic action introduced in 3.1.0. The integration has been tested
 with Home Assistant 2026.8.1 and 2026.9.4.
 
+## Hardware compatibility
+
+The tested setup uses the **Gree Zone Control System LE60-13/GH** for ducted heat
+pumps. Gree’s 2024 brochure describes this system for **Gree U-Match** ducted
+units and lists these model numbers. [Gree Zone Control System brochure](https://www.greeac.co.nz/storage/Downloads/ZoneControl/Gree-Zone-Control-System-2024.pdf#page=5)
+
+| Hardware | Model listed by Gree |
+| --- | --- |
+| Zone Control System | `LE60-13/GH` |
+| Zone control interface | `Z4K252AJ` |
+| Wired touchscreen controller | `XE70-13/E` |
+| G-Cloud Wi-Fi controller for Gree+ | `ME31-00/C13` |
+| RF room remote and temperature sensor | `LE60-13/C1` |
+
+The tested system’s Wi-Fi module reported firmware **V1.2.1**. Live tests
+confirmed master power, operating mode, fan speed, zone power, and zone
+setpoints. The model numbers above identify the zoning equipment. Check the
+rating labels for the separate indoor and outdoor heat pump model numbers.
+Compatibility may vary with the Wi-Fi module and firmware.
+
 ## Features
 
 - One shared asynchronous coordinator per controller, polling every 30 seconds.
@@ -38,14 +58,14 @@ for that domain. This is a YAML platform, without a UI configuration flow.
    `custom_components`. If HACS manages a different Gree integration, remove that
    integration from HACS before installing this one.
 2. In HACS, open the three-dot menu and select **Custom repositories**.
-3. Add `https://github.com/Innoxious/gree-ducted` with type **Integration**.
+3. Add `https://github.com/Innoxious/gree-ducted-zone-control` with type **Integration**.
 4. Open **Gree Ducted Zone Control** in HACS and download it.
 5. Add or retain the YAML configuration below, check the Home Assistant
    configuration, and restart Home Assistant.
 
 ### Manual installation
 
-1. Download the source archive from the [latest release](https://github.com/Innoxious/gree-ducted/releases/latest).
+1. Download the source archive from the [latest release](https://github.com/Innoxious/gree-ducted-zone-control/releases/latest).
 2. If you already have a `custom_components/gree` directory, back it up outside
    `custom_components` and remove it from there before copying the new files.
 3. Copy the release's `custom_components/gree` directory to your Home Assistant
