@@ -1,0 +1,13 @@
+get_prop_values:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          integration: gree
+          domain: climate
+    prop_list:
+      required: true
+      example: [Pow, AllErr, Demand]
+      selector:
+        object:

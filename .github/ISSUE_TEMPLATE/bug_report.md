@@ -18,7 +18,8 @@ Steps to reproduce the behavior:
 4. See error
 
 **Configuration**
-Share your YAML here
+Share a minimal example with placeholder values. Remove personal details,
+controller IP and MAC addresses, and keys before posting.
 
 **Expected behavior**
 A clear and concise description of what you expected to happen.
@@ -35,4 +36,4 @@ If applicable, add screenshots to help explain your problem.
 Add any other context about the problem here.
 
 **Logs**
-Please share your Home Assistant logs here. Make sure to remove any personal/secret information.
+Share only relevant log lines after removing personal details and credentials.

@@ -1,0 +1,168 @@
+# Ducted protocol observations
+
+The maintained controller uses encrypted local UDP on port 7000. The tested
+hardware uses AES-128-ECB, with PKCS#7 padding and a device key obtained by binding.
+The client also implements GCM, which has not been validated on ducted hardware.
+
+## Zone addressing
+
+The outer packet addresses the base controller MAC. The inner status request
+uses the base MAC followed by a two-digit decimal zone number, such as `00` or
+`01`. Commands address that extended MAC using `sub`.
+
+Zone 0 represents the master on the tested setup. It controls `Pow`, `Mod`,
+`WdSpd`, and `Quier`. Room zones control `Pow` and `StTem`. A zone setpoint is
+decoded as `StTem + 16` degrees Celsius. Conventional `SetTem` behavior does not
+apply to this controller.
+
+## Returned properties
+
+The tested controller returned these 22 columns:
+
+```text
+Pow Mod StTem WdSpd EnSvSt StFahFlg ColdMod HeatSvStTemMax CoolSvStTemMin
+TemUnit IndoorType OMod LowDeHumi Quier RmType RmNum VavleAllOn
+CSvStTemMinFlg HSvStTemMaxFlg AllErr InProtocol Demand
+```
+
+Only the power, mode, setpoint, and fan fields are currently exposed as controls.
+Names suggesting faults, demand, energy saving, or limits are not a complete
+semantic specification. Keep them read-only until behavior and encoding are
+established on hardware.
+
+Unsupported properties can be omitted from replies. Match each returned value
+to the returned column name. If `cols` is absent, accept positional mapping only
+when the returned count exactly matches the requested count. Retain zero as a
+valid value. A returned value alone does not prove that the physical unit
+implements a feature.
+
+## Native room temperatures
+
+The tested device did not return `TemSen`, `OutEnvTem`, `DwatSen`, `InEnvTem`,
+`EnvTem`, `RoomTem`, `RmTem`, `IndoorTem`, `ZoneTem`, `ActualTem`, `ActTem`,
+`ReturnTem`, `CoilerTem`, `InletTem`, or `TIndoor`.
+
+This is a limitation of the known Wi-Fi API, not proof that the physical
+zone-control system lacks temperature sensors. External HA sensors can populate
+the climate entity's measured temperature.
+
+## Upstream review, 3 October 2026
+
+- The ducted fork's last commit is from November 2024:
+  https://github.com/dgolovach/HomeAssistant-GreeClimateComponent-Ducted-ZoneControl
+- The original upstream has a stable 4.x implementation and a separate 5.0
+  rewrite. Neither is a replacement for the ducted field mappings:
+  https://github.com/RobHofmann/HomeAssistant-GreeClimateComponent
+- Automatic re-binding after a learned key becomes stale is worth adapting:
+  https://github.com/RobHofmann/HomeAssistant-GreeClimateComponent/pull/442
+- Read-only selected/all-property queries are useful investigation tools:
+  https://github.com/RobHofmann/HomeAssistant-GreeClimateComponent/blob/5.0-dev/docs/actions.md
+- Request size/count limits and bounded diagnostic sweeps matter when probing
+  more columns:
+  https://github.com/RobHofmann/HomeAssistant-GreeClimateComponent/pull/510
+- Proposed inverter/error sensors were closed without merging. The discussion
+  explains why a returned property is insufficient to establish physical support:
+  https://github.com/RobHofmann/HomeAssistant-GreeClimateComponent/pull/502
+
+Candidates investigated include `TemsSenOut`, `InEvaTem`,
+`HumSen`, `FaultDisplay`, `CompressorFqy`, and `CompressorTem`. These were not
+returned in the off/fan-only checks described below. An evaporator temperature must not automatically
+be presented as room temperature. Controller revision fields `IntProVer`,
+`MainConProVer`, and `SubConProVer` were mentioned in the ducted author's research
+but are not part of the currently validated 22-column poll:
+https://github.com/tomikaa87/gree-remote/issues/59#issuecomment-2495886176
+
+## Live follow-up: TemsSenOut and InEvaTem, 3 October 2026
+
+Both names were queried using read-only status requests with the heat pump off.
+
+- Two rounds covered master zone 0 and configured room zones 1–4.
+- Each round queried `Pow`, each candidate individually, and the three names
+  together. Four additional requests used the base controller MAC without a
+  zone suffix. In total, 44 status requests were sent.
+- All requests returned success (`r: 200`). Each single-temperature query
+  returned empty `cols` and `dat` lists. Combined requests returned only
+  `Pow: 0`; neither candidate appeared in any reply.
+- `Pow` returned correctly on every tested address, confirming that the empty
+  temperature results were not a general communication failure.
+- No HVAC command was sent. No sensor entity was added because there was no
+  returned measurement to expose.
+
+These two names are not exposed through the tested local API while the unit is
+off. The later fan-only check below also omitted them; heating and cooling remain
+untested.
+
+## Expanded diagnostic audit, 3 October 2026
+
+42 off-state and 37 low-speed fan-only status requests were answered without
+communication failures. Candidate batches covered all five configured zones;
+individual candidate requests also covered master zone 0 and the unsuffixed
+base controller address. No oversized-request or live key-rotation fault was
+induced.
+
+Neither operating state returned `CompressorFqy`, `CompressorTem`, `InEvaTem`,
+`EnvTem`, `TemsSenOut`, `OutEnvTem`, `TemSen`, `PM2P5`, `JFErrorCode`,
+`FaultDisplay`, `HumSen`, `DwatSen`, `Dfltr`, or `ReplaceHEPA`. The existing
+`AllErr` and `Demand` values were zero. Their meanings remain insufficiently
+decoded for fault descriptions or a demand sensor. Heating/cooling operation
+could expose different data and has not been checked.
+
+## Recovery and diagnostic bounds in 3.1.0
+
+Key recovery counts whole normal polls, rather than requests or individual zone
+failures. Three consecutive polls where every zone has a network/timeout or
+decryption failure clear only a learned session key. A successful zone read or
+a protocol validation failure breaks that streak. The next normal poll binds
+again. Explicit keys are retained; a failed control command is never replayed.
+Overlapping interval refreshes are skipped while one refresh is already pending.
+
+Status packets are bounded by 22 columns and 512 bytes of actual inner JSON.
+The manual action uses a single candidate plus the known `Pow` response check.
+An empty reply is a query error rather than proof of absent hardware. Diagnostic
+queries share the coordinator lock and yield between candidates; they never
+change normal snapshots, availability, or key-recovery counters. See the README
+for action input limits, deadlines, and response fields.
+
+Deployment validation on Home Assistant 2026.9.4 passed on 3 October 2026:
+
+- Configuration check valid; core restarted with all five climates available.
+- The response-only action registered and successfully queried master and room
+  entities. A 32-property request returned 22 known values and ten missing names,
+  with no errors or skipped requests. A 33-property request was rejected.
+- HA climate API calls selected fan-only mode and Low fan speed. The diagnostic
+  action independently read back `Pow=1`, `Mod=4`, `WdSpd=1`, and `Quier=0`.
+- All 39 offline tests and Ruff passed. Key rotation is covered by simulated
+  timeout/decryption failures, not by live Wi-Fi re-pairing of the controller.
+
+## Command verification in 3.2.0
+
+The coordinator checks the explicit change fields against actual controller
+readback after sending a command once. Master commands can change `Pow`, `Mod`,
+`WdSpd`, and `Quier`; room commands can change `Pow` and `StTem`. Empty requests
+or unsupported change fields are rejected before reading or writing the device.
+The climate platform continues to encode values using the existing mappings.
+
+The first validated readback is published. If any requested fields differ,
+the coordinator holds its existing request lock, waits one second, and fetches
+one further status readback. That actual state is also published; a persistent
+mismatch raises `GreeCommandVerificationError`, which the climate platform
+surfaces as a Home Assistant action error. Only explicit change fields are
+compared, including legitimate zero values. Unrelated status changes do not
+fail the command. A failed delayed read leaves the previous valid actual
+snapshot intact and propagates the communication/protocol error.
+
+Reads retain the existing bounded communication retries. No command is
+automatically replayed, and mismatches do not increment key-recovery counters
+or make an otherwise responsive controller unavailable. No temperature
+freshness, HomeKit configuration, or additional sensor behavior is changed.
+
+Validation on Home Assistant 2026.9.4, 3 October 2026:
+
+- All 57 offline tests and Ruff passed. Independent review covered persistent
+  mismatches, delayed settling, partial success, single-write guarantees, and
+  serialization. Rejected/ignored commands were simulated rather than forced
+  on the live controller.
+- Configuration check valid; HA core restarted and the configured climates loaded.
+- Live HA climate actions and independent property queries verified master
+  power, fan-only mode, Low fan speed, room power, and encoded room setpoints.
+  The room target was changed and restored while the master stayed fan-only.

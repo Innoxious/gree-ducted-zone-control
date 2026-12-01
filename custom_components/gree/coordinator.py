@@ -1,0 +1,361 @@
+"""Shared polling coordinator for a Gree ducted controller."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.start import async_at_start
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    COMMAND_VERIFY_DELAY_SECONDS,
+    DUCTED_STATUS_COLUMNS,
+    MASTER_REQUIRED_COLUMNS,
+    MAX_QUERY_FAILURES,
+    MAX_QUERY_PROPERTIES,
+    POLL_GAP_SECONDS,
+    POLL_INTERVAL,
+    POLL_RETRIES,
+    QUERY_REQUEST_TIMEOUT,
+    QUERY_TOTAL_TIMEOUT,
+    STALE_KEY_FAILURE_POLLS,
+    ZONE_REQUIRED_COLUMNS,
+)
+from .exceptions import (
+    GreeCommandVerificationError,
+    GreeCommunicationError,
+    GreeEncryptionError,
+    GreeError,
+    GreeProtocolError,
+    GreeTimeoutError,
+)
+from .protocol import GreeDuctedClient
+
+_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneConfig:
+    """Configuration required to poll and control a zone."""
+
+    zone_id: int
+    master: bool
+    max_failures: int
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneSnapshot:
+    """Latest validated state and communication health for one zone."""
+
+    values: dict[str, Any]
+    last_success: datetime | None = None
+    consecutive_failures: int = 0
+    last_error: str | None = None
+
+
+class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
+    """Poll all zones through one serialized controller connection."""
+
+    def __init__(self, hass: HomeAssistant, client: GreeDuctedClient) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"Gree ducted {client.mac}",
+            update_interval=None,
+            always_update=True,
+        )
+        self.client = client
+        self.data = {}
+        self._zones: dict[int, ZoneConfig] = {}
+        self._request_lock = asyncio.Lock()
+        self._start_registered = False
+        self._unsub_interval = None
+        self._controller_failure_polls = 0
+        self._refresh_running = False
+
+    def start(self) -> None:
+        """Start one explicit polling timer for this YAML-defined controller."""
+        if self._start_registered:
+            return
+        self._start_registered = True
+        async_at_start(self.hass, self._start_interval)
+
+    @callback
+    def _start_interval(self, hass: HomeAssistant) -> None:
+        """Attach the interval after Home Assistant reaches its running state."""
+        self._unsub_interval = async_track_time_interval(
+            hass,
+            self._async_interval_refresh,
+            POLL_INTERVAL,
+            name=f"Gree ducted {self.client.mac}",
+            cancel_on_shutdown=True,
+        )
+        hass.async_create_task(
+            self._async_interval_refresh(dt_util.utcnow()),
+            f"Initial Gree ducted refresh {self.client.mac}",
+        )
+
+    async def _async_interval_refresh(self, now: datetime) -> None:
+        """Refresh all zones on the shared interval."""
+        if self._refresh_running:
+            return
+        self._refresh_running = True
+        try:
+            self.async_set_updated_data(await self._async_update_data())
+        finally:
+            self._refresh_running = False
+
+    def register_zone(self, config: ZoneConfig) -> None:
+        """Register a YAML-defined zone with this controller."""
+        existing = self._zones.get(config.zone_id)
+        if existing is not None and existing != config:
+            raise ValueError(
+                f"Zone {config.zone_id} has conflicting controller configuration"
+            )
+        self._zones[config.zone_id] = config
+
+    def zone_snapshot(self, zone_id: int) -> ZoneSnapshot | None:
+        """Return the latest snapshot for a zone."""
+        return self.data.get(zone_id)
+
+    def zone_available(self, zone_id: int) -> bool:
+        """Return availability using validated data and per-zone failures."""
+        snapshot = self.zone_snapshot(zone_id)
+        config = self._zones.get(zone_id)
+        return bool(
+            snapshot is not None
+            and snapshot.values
+            and config is not None
+            and snapshot.consecutive_failures < config.max_failures
+        )
+
+    async def _async_update_data(self) -> dict[int, ZoneSnapshot]:
+        """Fetch all configured zones sequentially."""
+        async with self._request_lock:
+            updated = dict(self.data)
+            zone_configs = [self._zones[zone] for zone in sorted(self._zones)]
+
+            try:
+                await self._async_bind_with_retry()
+            except GreeError as err:
+                _LOGGER.warning("Unable to bind to Gree controller: %s", err)
+                return {
+                    config.zone_id: self._failed_snapshot(config.zone_id, err)
+                    for config in zone_configs
+                }
+
+            all_recoverable_failures = bool(zone_configs)
+            for index, config in enumerate(zone_configs):
+                try:
+                    values = await self._async_poll_zone_with_retry(config)
+                except GreeError as err:
+                    if not isinstance(
+                        err, (GreeCommunicationError, GreeEncryptionError)
+                    ):
+                        all_recoverable_failures = False
+                    updated[config.zone_id] = self._failed_snapshot(config.zone_id, err)
+                    _LOGGER.warning(
+                        "Gree zone %s status failed: %s", config.zone_id, err
+                    )
+                else:
+                    all_recoverable_failures = False
+                    updated[config.zone_id] = ZoneSnapshot(
+                        values=values,
+                        last_success=dt_util.utcnow(),
+                    )
+
+                if index < len(zone_configs) - 1:
+                    await asyncio.sleep(POLL_GAP_SECONDS)
+
+            self._record_controller_poll(all_recoverable_failures)
+            return updated
+
+    def _record_controller_poll(self, all_recoverable_failures: bool) -> None:
+        """Recover only when every zone failed to communicate or decrypt."""
+        if not all_recoverable_failures:
+            self._controller_failure_polls = 0
+            return
+        self._controller_failure_polls += 1
+        if self._controller_failure_polls < STALE_KEY_FAILURE_POLLS:
+            return
+        self._controller_failure_polls = 0
+        if self.client.clear_learned_key():
+            _LOGGER.warning(
+                "All Gree zones failed repeatedly; re-binding on the next poll"
+            )
+        else:
+            _LOGGER.warning(
+                "All Gree zones failed repeatedly; configured encryption key preserved"
+            )
+
+    async def async_query_properties(
+        self, zone_id: int, columns: list[str]
+    ) -> dict[str, Any]:
+        """Read selected properties without publishing or changing HVAC state."""
+        if zone_id not in self._zones:
+            raise ValueError("Zone is not configured")
+        # Validate all names before any traffic, including the action's limit.
+        self.client._status_batches(zone_id, columns)
+        if len(columns) > MAX_QUERY_PROPERTIES:
+            raise ValueError("Too many diagnostic properties")
+        states: dict[str, Any] = {}
+        missing: list[str] = []
+        errors: dict[str, str] = {}
+        attempted = 0
+        failures = 0
+        try:
+            async with asyncio.timeout(QUERY_TOTAL_TIMEOUT):
+                for column in columns:
+                    # Release the shared lock between reads so normal control and
+                    # polling can proceed. Diagnostics never retry commands.
+                    async with self._request_lock:
+                        attempted += 1
+                        try:
+                            async with asyncio.timeout(QUERY_REQUEST_TIMEOUT):
+                                requested = (
+                                    ["Pow"] if column == "Pow" else ["Pow", column]
+                                )
+                                values = await self.client.async_get_status(
+                                    zone_id, requested
+                                )
+                                self.client.require_columns(values, {"Pow"})
+                        except (GreeError, TimeoutError) as err:
+                            errors[column] = (
+                                GreeTimeoutError.__name__
+                                if isinstance(err, TimeoutError)
+                                else type(err).__name__
+                            )
+                            failures += 1
+                        else:
+                            failures = 0
+                            if column in values:
+                                states[column] = values[column]
+                            else:
+                                missing.append(column)
+                    if failures >= MAX_QUERY_FAILURES:
+                        break
+                    if attempted < len(columns):
+                        await asyncio.sleep(POLL_GAP_SECONDS)
+        except TimeoutError:
+            # The overall deadline can expire in a read or while waiting for the
+            # lock. Distinguish failed/unfinished reads from unattempted names.
+            if (
+                attempted
+                and columns[attempted - 1] not in states
+                and columns[attempted - 1] not in missing
+                and columns[attempted - 1] not in errors
+            ):
+                errors[columns[attempted - 1]] = GreeTimeoutError.__name__
+        return {
+            "zone_id": zone_id,
+            "states": states,
+            "missing": missing,
+            "errors": errors,
+            "skipped": columns[attempted:],
+        }
+
+    async def _async_bind_with_retry(self) -> None:
+        """Bind to the controller, retrying transient communication failures."""
+        for attempt in range(POLL_RETRIES + 1):
+            try:
+                await self.client.async_ensure_bound()
+                return
+            except GreeCommunicationError:
+                if attempt >= POLL_RETRIES:
+                    raise
+                await asyncio.sleep(POLL_GAP_SECONDS)
+        raise AssertionError("Unreachable bind retry state")
+
+    async def async_set_zone_options(
+        self, zone_id: int, changes: dict[str, int | float]
+    ) -> None:
+        """Write once, then verify requested fields against actual readback."""
+        config = self._zones[zone_id]
+        command_fields = (
+            ("Pow", "Mod", "WdSpd", "Quier") if config.master else ("Pow", "StTem")
+        )
+        if not changes or not changes.keys() <= set(command_fields):
+            raise GreeProtocolError("Command must specify supported zone settings")
+        async with self._request_lock:
+            current = await self._async_poll_zone_with_retry(config)
+            merged = dict(current)
+            merged.update(changes)
+
+            command = {field: merged[field] for field in command_fields}
+            await self.client.async_set_options(zone_id, command)
+            readback = await self._async_poll_zone_with_retry(config)
+            self._publish_zone_readback(zone_id, readback)
+
+            mismatched = [
+                field
+                for field, expected in changes.items()
+                if readback.get(field) != expected
+            ]
+            if not mismatched:
+                return
+
+            # Some firmware acknowledges a setting before status catches up.
+            # Keep the lock across the grace period and never repeat the write.
+            await asyncio.sleep(COMMAND_VERIFY_DELAY_SECONDS)
+            readback = await self._async_poll_zone_with_retry(config)
+            self._publish_zone_readback(zone_id, readback)
+            mismatched = [
+                field
+                for field, expected in changes.items()
+                if readback.get(field) != expected
+            ]
+            if mismatched:
+                labels = {
+                    "Pow": "power",
+                    "Mod": "operating mode",
+                    "WdSpd": "fan speed",
+                    "Quier": "quiet mode",
+                    "StTem": "target temperature",
+                }
+                settings = ", ".join(labels[field] for field in mismatched)
+                raise GreeCommandVerificationError(
+                    f"Controller did not apply the requested {settings} for zone {zone_id}; "
+                    "the displayed state reflects the controller's actual settings"
+                )
+
+    def _publish_zone_readback(self, zone_id: int, values: dict[str, Any]) -> None:
+        """Publish validated actual state even when a command did not take effect."""
+        updated = dict(self.data)
+        updated[zone_id] = ZoneSnapshot(values=values, last_success=dt_util.utcnow())
+        self.async_set_updated_data(updated)
+
+    async def _async_poll_zone_with_retry(self, config: ZoneConfig) -> dict[str, Any]:
+        """Poll one zone, retrying only transient communication failures."""
+        for attempt in range(POLL_RETRIES + 1):
+            try:
+                values = await self.client.async_get_status(
+                    config.zone_id, DUCTED_STATUS_COLUMNS
+                )
+                required = (
+                    MASTER_REQUIRED_COLUMNS if config.master else ZONE_REQUIRED_COLUMNS
+                )
+                self.client.require_columns(values, required)
+                return values
+            except GreeCommunicationError:
+                if attempt >= POLL_RETRIES:
+                    raise
+                await asyncio.sleep(POLL_GAP_SECONDS)
+        raise AssertionError("Unreachable retry state")
+
+    def _failed_snapshot(self, zone_id: int, err: GreeError) -> ZoneSnapshot:
+        previous = self.data.get(zone_id)
+        return ZoneSnapshot(
+            values=dict(previous.values) if previous is not None else {},
+            last_success=previous.last_success if previous is not None else None,
+            consecutive_failures=(
+                previous.consecutive_failures + 1 if previous is not None else 1
+            ),
+            last_error=str(err),
+        )

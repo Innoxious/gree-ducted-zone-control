@@ -1,0 +1,361 @@
+"""Async client for the Gree ducted UDP protocol."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import json
+import re
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any
+
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad, unpad
+
+from .const import (
+    GCM_AAD,
+    GCM_IV,
+    GENERIC_ECB_KEY,
+    GENERIC_GCM_KEY,
+    MAX_PROPERTY_NAME_LENGTH,
+    MAX_STATUS_BYTES,
+    MAX_STATUS_COLUMNS,
+)
+from .exceptions import (
+    GreeCommunicationError,
+    GreeEncryptionError,
+    GreeProtocolError,
+    GreeResponseAlignmentError,
+    GreeTimeoutError,
+)
+
+
+class _OneShotDatagramProtocol(asyncio.DatagramProtocol):
+    """Send one datagram and resolve a future with the first reply."""
+
+    def __init__(self, payload: bytes, future: asyncio.Future[bytes]) -> None:
+        self._payload = payload
+        self._future = future
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        transport.sendto(self._payload)  # type: ignore[attr-defined]
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        if not self._future.done():
+            self._future.set_result(data)
+
+    def error_received(self, exc: Exception) -> None:
+        if not self._future.done():
+            self._future.set_exception(exc)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if exc is not None and not self._future.done():
+            self._future.set_exception(exc)
+
+
+class GreeDuctedClient:
+    """Communicate with one physical Gree ducted controller."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        mac: str,
+        *,
+        timeout: float,
+        encryption_version: int = 1,
+        encryption_key: str | None = None,
+        uid: int = 0,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.mac = mac.replace(":", "").replace("-", "").lower()
+        self.timeout = timeout
+        self.encryption_version = encryption_version
+        self.uid = uid
+        self._user_provided_key = bool(encryption_key)
+        self._key = encryption_key.encode("utf-8") if encryption_key else None
+
+        if encryption_version not in (1, 2):
+            raise GreeProtocolError(
+                f"Unsupported encryption version {encryption_version}"
+            )
+        if self._key is not None and len(self._key) != 16:
+            raise GreeEncryptionError("Configured encryption key must be 16 bytes")
+
+    @property
+    def is_bound(self) -> bool:
+        """Return whether a device-specific key is available."""
+        return self._key is not None
+
+    def clear_learned_key(self) -> bool:
+        """Discard a learned session key, preserving any explicitly set key."""
+        if self._user_provided_key or self._key is None:
+            return False
+        self._key = None
+        return True
+
+    async def async_ensure_bound(self) -> None:
+        """Obtain the device-specific key when it was not configured."""
+        if self._key is not None:
+            return
+
+        generic_key = (
+            GENERIC_ECB_KEY if self.encryption_version == 1 else GENERIC_GCM_KEY
+        )
+        bind = {"mac": self.mac, "t": "bind", "uid": 0}
+        if self.encryption_version == 2:
+            bind["cid"] = self.mac
+        inner = await self._async_request(bind, key=generic_key, packet_index=1)
+
+        if (
+            inner.get("t") not in (None, "bindok", "bindOk")
+            or inner.get("r", 200) != 200
+        ):
+            raise GreeProtocolError(
+                "Controller rejected the bind request "
+                f"(type={inner.get('t')!r}, code={inner.get('r')!r})"
+            )
+        key = inner.get("key")
+        if not isinstance(key, str) or len(key.encode("utf-8")) != 16:
+            raise GreeProtocolError("Bind response did not contain a valid key")
+        self._key = key.encode("utf-8")
+
+    async def async_get_status(
+        self, zone_id: int, requested_columns: Sequence[str]
+    ) -> dict[str, Any]:
+        """Fetch and safely align status values for a zone."""
+        batches = self._status_batches(zone_id, requested_columns)
+        await self.async_ensure_bound()
+        values: dict[str, Any] = {}
+        for columns in batches:
+            inner = await self._async_request(self._status_request(zone_id, columns))
+            if inner.get("r", 200) != 200:
+                raise GreeProtocolError(
+                    f"Status request returned response code {inner.get('r')}"
+                )
+            values.update(self.align_status_response(inner, columns))
+        return values
+
+    def _status_request(self, zone_id: int, columns: Sequence[str]) -> dict[str, Any]:
+        return {
+            "r": 200,
+            "cols": list(columns),
+            "mac": self._zone_mac(zone_id),
+            "t": "status",
+        }
+
+    def _status_batches(self, zone_id: int, columns: Sequence[str]) -> list[list[str]]:
+        """Split status reads by both column count and serialized byte size."""
+        if not columns or len(set(columns)) != len(columns):
+            raise GreeProtocolError("Status properties must be nonempty and unique")
+        batches: list[list[str]] = []
+        current: list[str] = []
+        for column in columns:
+            if (
+                not isinstance(column, str)
+                or len(column) > MAX_PROPERTY_NAME_LENGTH
+                or re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", column) is None
+            ):
+                raise GreeProtocolError("Invalid status property name")
+            candidate = current + [column]
+            size = len(
+                json.dumps(
+                    self._status_request(zone_id, candidate), separators=(",", ":")
+                ).encode("utf-8")
+            )
+            if len(candidate) > MAX_STATUS_COLUMNS or size > MAX_STATUS_BYTES:
+                single_size = len(
+                    json.dumps(
+                        self._status_request(zone_id, [column]), separators=(",", ":")
+                    ).encode("utf-8")
+                )
+                if single_size > MAX_STATUS_BYTES:
+                    raise GreeProtocolError(
+                        "Single status property exceeds request size limit"
+                    )
+                if current:
+                    batches.append(current)
+                current = [column]
+            else:
+                current = candidate
+        if current:
+            batches.append(current)
+        return batches
+
+    async def async_set_options(
+        self,
+        zone_id: int,
+        options: Mapping[str, int | float],
+    ) -> None:
+        """Set a validated collection of options for a zone."""
+        await self.async_ensure_bound()
+        names = list(options)
+        values = [options[name] for name in names]
+        inner = await self._async_request(
+            {
+                "opt": names,
+                "p": values,
+                "t": "cmd",
+                "sub": self._zone_mac(zone_id),
+            }
+        )
+        if inner.get("r", 200) != 200:
+            raise GreeProtocolError(f"Command returned response code {inner.get('r')}")
+
+    @staticmethod
+    def align_status_response(
+        response: Mapping[str, Any], requested_columns: Sequence[str]
+    ) -> dict[str, Any]:
+        """Map response values to columns without making unsafe assumptions."""
+        values = response.get("dat")
+        if not isinstance(values, list):
+            raise GreeProtocolError("Status response does not contain a data list")
+
+        returned_columns = response.get("cols")
+        if returned_columns is not None:
+            if not isinstance(returned_columns, list) or not all(
+                isinstance(column, str) for column in returned_columns
+            ):
+                raise GreeResponseAlignmentError(
+                    "Status response columns are malformed"
+                )
+            if len(returned_columns) != len(values):
+                raise GreeResponseAlignmentError(
+                    "Returned column and value counts do not match"
+                )
+            if len(set(returned_columns)) != len(returned_columns):
+                raise GreeResponseAlignmentError(
+                    "Status response contains duplicate columns"
+                )
+            unexpected = set(returned_columns) - set(requested_columns)
+            if unexpected:
+                raise GreeResponseAlignmentError(
+                    f"Status response contains unexpected columns: {sorted(unexpected)}"
+                )
+            return dict(zip(returned_columns, values, strict=True))
+
+        if len(values) != len(requested_columns):
+            raise GreeResponseAlignmentError(
+                "Controller omitted returned columns and the value count differs "
+                "from the request"
+            )
+        return dict(zip(requested_columns, values, strict=True))
+
+    @staticmethod
+    def require_columns(values: Mapping[str, Any], required: Collection[str]) -> None:
+        """Require fields needed to represent or control an entity."""
+        missing = set(required) - set(values)
+        if missing:
+            raise GreeProtocolError(
+                f"Status response is missing required columns: {sorted(missing)}"
+            )
+
+    async def _async_request(
+        self,
+        inner: Mapping[str, Any],
+        *,
+        key: bytes | None = None,
+        packet_index: int = 0,
+    ) -> dict[str, Any]:
+        encryption_key = key or self._key
+        if encryption_key is None:
+            raise GreeEncryptionError("Device has not been bound")
+
+        plaintext = json.dumps(inner, separators=(",", ":"))
+        outer = self._encode_outer(plaintext, encryption_key, packet_index)
+        response_bytes = await self._async_exchange(
+            json.dumps(outer, separators=(",", ":")).encode("utf-8")
+        )
+        try:
+            response = json.loads(response_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise GreeProtocolError("Controller returned invalid outer JSON") from err
+        if not isinstance(response, dict):
+            raise GreeProtocolError("Controller outer response is not an object")
+        return self._decode_outer(response, encryption_key)
+
+    async def _async_exchange(self, payload: bytes) -> bytes:
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bytes] = loop.create_future()
+        transport: asyncio.DatagramTransport | None = None
+        try:
+            transport, _ = await loop.create_datagram_endpoint(
+                lambda: _OneShotDatagramProtocol(payload, future),
+                remote_addr=(self.host, self.port),
+            )
+            async with asyncio.timeout(self.timeout):
+                return await future
+        except TimeoutError as err:
+            raise GreeTimeoutError(
+                f"Timed out waiting for {self.host}:{self.port}"
+            ) from err
+        except OSError as err:
+            raise GreeCommunicationError(
+                f"UDP communication with {self.host}:{self.port} failed"
+            ) from err
+        finally:
+            if transport is not None:
+                transport.close()
+
+    def _encode_outer(
+        self, plaintext: str, key: bytes, packet_index: int
+    ) -> dict[str, Any]:
+        outer: dict[str, Any] = {
+            "cid": "app",
+            "i": packet_index,
+            "t": "pack",
+            "tcid": self.mac,
+            "uid": self.uid,
+        }
+        try:
+            if self.encryption_version == 1:
+                cipher = AES.new(key, AES.MODE_ECB)
+                encrypted = cipher.encrypt(
+                    pad(plaintext.encode("utf-8"), AES.block_size)
+                )
+                outer["pack"] = base64.b64encode(encrypted).decode("ascii")
+            else:
+                cipher = AES.new(key, AES.MODE_GCM, nonce=GCM_IV)
+                cipher.update(GCM_AAD)
+                encrypted, tag = cipher.encrypt_and_digest(plaintext.encode("utf-8"))
+                outer["pack"] = base64.b64encode(encrypted).decode("ascii")
+                outer["tag"] = base64.b64encode(tag).decode("ascii")
+        except (TypeError, ValueError) as err:
+            raise GreeEncryptionError("Unable to encrypt request") from err
+        return outer
+
+    def _decode_outer(self, response: Mapping[str, Any], key: bytes) -> dict[str, Any]:
+        encoded_pack = response.get("pack")
+        if not isinstance(encoded_pack, str):
+            raise GreeProtocolError("Controller response does not contain a pack")
+        try:
+            encrypted = base64.b64decode(encoded_pack, validate=True)
+            if self.encryption_version == 1:
+                cipher = AES.new(key, AES.MODE_ECB)
+                plaintext = unpad(cipher.decrypt(encrypted), AES.block_size)
+            else:
+                encoded_tag = response.get("tag")
+                if not isinstance(encoded_tag, str):
+                    raise GreeProtocolError("GCM response does not contain a tag")
+                tag = base64.b64decode(encoded_tag, validate=True)
+                cipher = AES.new(key, AES.MODE_GCM, nonce=GCM_IV)
+                cipher.update(GCM_AAD)
+                plaintext = cipher.decrypt_and_verify(encrypted, tag)
+            decoded = json.loads(plaintext.decode("utf-8"))
+        except GreeProtocolError:
+            raise
+        except (
+            binascii.Error,
+            UnicodeDecodeError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as err:
+            raise GreeEncryptionError("Unable to decrypt controller response") from err
+        if not isinstance(decoded, dict):
+            raise GreeProtocolError("Decrypted response is not an object")
+        return decoded
+
+    def _zone_mac(self, zone_id: int) -> str:
+        return f"{self.mac}{zone_id:02d}"

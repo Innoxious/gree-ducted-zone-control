@@ -1,0 +1,18 @@
+{
+  "services": {
+    "get_prop_values": {
+      "name": "Read ducted controller properties",
+      "description": "Read up to 32 selected raw properties from one configured zone without changing the heat pump. A missing value does not establish hardware support.",
+      "fields": {
+        "entity_id": {
+          "name": "Climate entity",
+          "description": "Select the master controller or one configured room zone."
+        },
+        "prop_list": {
+          "name": "Property names",
+          "description": "List of distinct protocol property names, for example Pow, AllErr and Demand."
+        }
+      }
+    }
+  }
+}
