@@ -21,4 +21,8 @@ The release also adds integration tests, installation and protocol documentation
 and HACS metadata. The original ducted-zone change and author history are retained
 through the upstream fork.
 
+The integration icon and logo use the XE70-13/E touchscreen photograph from
+page 3 of [Gree New Zealand’s 2024 Zone Control System brochure](https://www.greeac.co.nz/storage/Downloads/ZoneControl/Gree-Zone-Control-System-2024.pdf#page=3).
+The photograph and Gree mark belong to their respective owners.
+
 License: GNU General Public License, version 3. See LICENSE.

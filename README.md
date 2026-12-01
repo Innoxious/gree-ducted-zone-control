@@ -9,6 +9,8 @@ Existing YAML installations can use the wizard to import their settings.
 
 ## Hardware compatibility
 
+![Gree XE70-13/E touchscreen wall controller](custom_components/gree/brand/logo.png)
+
 The tested setup uses the **Gree Zone Control System LE60-13/GH** for ducted heat
 pumps. Gree’s 2024 brochure describes this system for **Gree U-Match** ducted
 units and lists these model numbers. [Gree Zone Control System brochure](https://www.greeac.co.nz/storage/Downloads/ZoneControl/Gree-Zone-Control-System-2024.pdf#page=5)
