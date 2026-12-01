@@ -1,0 +1,236 @@
+"""Exercise setup, room management and YAML handoff on real Home Assistant.
+
+Run with the official Home Assistant container and the repository mounted at /src.
+"""
+
+import asyncio
+import base64
+import json
+import logging
+import shutil
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad, unpad
+from homeassistant import bootstrap, config_entries, data_entry_flow, loader
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry
+from homeassistant.setup import async_setup_component
+
+from custom_components.gree.const import GENERIC_ECB_KEY
+
+MAC = "001122334455"
+SESSION_KEY = b"test fixture key"
+MASTER = {"Pow": 1, "Mod": 4, "WdSpd": 1, "Quier": 0}
+ROOM = {"Pow": 1, "StTem": 4}
+SOURCE = Path("/src/custom_components/gree")
+TCP_HOST = "127.0.0.1"
+
+
+class SimulatedController(asyncio.DatagramProtocol):
+    """Respond to the packets used by validation and normal polling."""
+
+    def connection_made(self, transport):
+        self.transport = transport
+        self.commands = 0
+
+    def datagram_received(self, payload, address):
+        request = json.loads(payload)
+        key = GENERIC_ECB_KEY if request.get("i") == 1 else SESSION_KEY
+        if request["t"] == "scan":
+            key = GENERIC_ECB_KEY
+            response = {"t": "dev", "mac": MAC}
+        else:
+            decoded = unpad(
+                AES.new(key, AES.MODE_ECB).decrypt(base64.b64decode(request["pack"])), 16
+            )
+            message = json.loads(decoded)
+            if message["t"] == "bind":
+                response = {"t": "bindOk", "r": 200, "key": SESSION_KEY.decode()}
+            elif message["t"] == "status":
+                zone = int(message["mac"][-2:])
+                status = MASTER if zone == 0 else ROOM if zone in (1, 2) else {}
+                columns = [column for column in message["cols"] if column in status]
+                response = {"t": "dat", "r": 200, "cols": columns,
+                            "dat": [status[column] for column in columns]}
+            else:
+                self.commands += 1
+                return
+        encrypted = AES.new(key, AES.MODE_ECB).encrypt(pad(json.dumps(response).encode(), 16))
+        self.transport.sendto(
+            json.dumps({"t": "pack", "pack": base64.b64encode(encrypted).decode()}).encode(),
+            address,
+        )
+
+
+async def wait_for(predicate):
+    async with asyncio.timeout(20):
+        while not predicate():
+            await asyncio.sleep(0.05)
+
+
+@asynccontextmanager
+async def running_hass(directory, config):
+    hass = HomeAssistant(str(directory))
+    loader.async_setup(hass)
+    hass.config.skip_pip = True
+    assert await bootstrap.async_from_config_dict(config, hass)
+    await hass.async_start()
+    try:
+        yield hass
+    finally:
+        await hass.async_stop(force=True)
+
+
+async def setup_flow(hass):
+    return await hass.config_entries.flow.async_init(
+        "gree", context={"source": config_entries.SOURCE_USER}
+    )
+
+
+async def new_controller(hass, port):
+    flow = await setup_flow(hass)
+    assert flow["step_id"] == "connect", flow
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"host": TCP_HOST, "advanced": {"port": port}}
+    )
+    assert result["step_id"] == "rooms", result
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {"next_step_id": "add_room"})
+    assert result["step_id"] == "add_room", result
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"zone_id": 9, "name": "Unresponsive"}
+    )
+    assert result["errors"] == {"base": "invalid_room"}, result
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"zone_id": 1, "name": "First room"}
+    )
+    assert result["step_id"] == "rooms", result
+    await hass.config_entries.flow.async_configure(flow["flow_id"], {"next_step_id": "add_room"})
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"zone_id": 1, "name": "Duplicate"}
+    )
+    assert result["errors"] == {"zone_id": "duplicate_zone"}, result
+    # Finish from the menu after adding a second room.
+    await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"zone_id": 2, "name": "Second room"}
+    )
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {"next_step_id": "finish"})
+    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY, result
+    entry = result["result"]
+    await wait_for(lambda: hass.states.is_state("climate.first_room", "auto"))
+    assert hass.states.get("climate.first_room").attributes["temperature"] == 20
+    assert entry.unique_id == MAC and len(entry.subentries) == 2
+    assert hass.services.has_service("gree", "get_prop_values")
+
+    subentries = hass.config_entries.subentries
+    zone = next(subentry for subentry in entry.subentries.values() if subentry.unique_id == "1")
+    previous_coordinator = entry.runtime_data
+    reconfigure = await subentries.async_init(
+        (entry.entry_id, "zone"), context={"source": "reconfigure", "subentry_id": zone.subentry_id}
+    )
+    result = await subentries.async_configure(
+        reconfigure["flow_id"], {"name": "Renamed room", "temp_sensor": "sensor.example"}
+    )
+    assert result["reason"] == "reconfigure_successful", result
+    await wait_for(lambda: entry.runtime_data is not previous_coordinator)
+    await wait_for(lambda: hass.states.is_state("climate.first_room", "auto"))
+    assert previous_coordinator._stopped
+    assert zone.data["temp_sensor"] == "sensor.example"
+
+    other_zone = next(subentry for subentry in entry.subentries.values() if subentry.unique_id == "2")
+    hass.config_entries.async_remove_subentry(entry, other_zone.subentry_id)
+    await wait_for(lambda: hass.states.get("climate.second_room") is None)
+    add = await subentries.async_init((entry.entry_id, "zone"), context={"source": "user"})
+    result = await subentries.async_configure(
+        add["flow_id"], {"zone_id": 2, "name": "Second room"}
+    )
+    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY, result
+    await wait_for(lambda: hass.states.is_state("climate.second_room", "auto"))
+    coordinator = entry.runtime_data
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert coordinator._stopped
+    assert not (hass.data["gree"]["query_targets"])
+
+
+async def stage_import(hass):
+    try:
+        await wait_for(lambda: hass.states.is_state("climate.legacy_room", "auto"))
+    except TimeoutError as err:
+        states = [(state.entity_id, state.state) for state in hass.states.async_all("climate")]
+        raise AssertionError(f"YAML climate entities did not load: {states}") from err
+    registry = entity_registry.async_get(hass)
+    registry.async_update_entity("climate.legacy_room", name="Custom room label")
+    flow = await setup_flow(hass)
+    assert flow["step_id"] == "user", flow
+    await hass.config_entries.flow.async_configure(flow["flow_id"], {"next_step_id": "import_yaml"})
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {"mac": MAC})
+    assert result["step_id"] == "confirm_import", result
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {})
+    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY, result
+    entry = result["result"]
+    assert entry.state is config_entries.ConfigEntryState.SETUP_ERROR
+    assert hass.states.is_state("climate.legacy_room", "auto")
+    assert registry.async_get("climate.legacy_room").config_entry_id is None
+    assert len(hass.data["gree"]["coordinators"]) == 1
+    return entry.entry_id
+
+
+async def main():
+    scenario = sys.argv[1]
+    directory = Path(sys.argv[2])
+    directory.mkdir(exist_ok=True)
+    shutil.copytree(SOURCE, directory / "custom_components/gree", dirs_exist_ok=True)
+    transport, controller = await asyncio.get_running_loop().create_datagram_endpoint(
+        SimulatedController, local_addr=(TCP_HOST, 0)
+    )
+    try:
+        port = transport.get_extra_info("sockname")[1]
+        if scenario == "import":
+            (directory / "controller_port").write_text(str(port))
+        elif scenario == "after_import":
+            transport.close()
+            port = int((directory / "controller_port").read_text())
+            transport, controller = await asyncio.get_running_loop().create_datagram_endpoint(
+                SimulatedController, local_addr=(TCP_HOST, port)
+            )
+
+        configuration = {}
+        if scenario == "import":
+            configuration["climate"] = [
+                {"platform": "gree", "host": TCP_HOST, "port": port, "mac": MAC,
+                 "zone_id": 0, "master": True, "name": "Legacy master"},
+                {"platform": "gree", "host": TCP_HOST, "port": port, "mac": MAC,
+                 "zone_id": 1, "name": "Legacy room", "temp_sensor": "sensor.example"},
+            ]
+        async with running_hass(directory, configuration) as hass:
+            if scenario == "wizard":
+                assert await async_setup_component(hass, "gree", {})
+                await new_controller(hass, port)
+            elif scenario == "import":
+                entry_id = await stage_import(hass)
+                (directory / "controller_entry").write_text(entry_id)
+            else:
+                await wait_for(lambda: hass.states.is_state("climate.legacy_room", "auto"))
+                entry = hass.config_entries.async_get_entry((directory / "controller_entry").read_text())
+                adopted = entity_registry.async_get(hass).async_get("climate.legacy_room")
+                assert adopted.unique_id == f"climate.gree_{MAC}_1"
+                assert adopted.name == "Custom room label"
+                assert adopted.config_entry_id == entry.entry_id
+                assert adopted.config_subentry_id in entry.subentries
+                assert entry.subentries[adopted.config_subentry_id].data["temp_sensor"] == "sensor.example"
+                assert not hass.data["gree"].get("coordinators")
+                assert hass.states.get("climate.legacy_room_2") is None
+            assert controller.commands == 0
+            print(f"Passed Gree setup scenario: {scenario}")
+    finally:
+        transport.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.WARNING)
+    # These built-in integrations need a multicast-capable network interface.
+    logging.getLogger("homeassistant.components.analytics").setLevel(logging.CRITICAL)
+    logging.getLogger("homeassistant.components.marketplace").setLevel(logging.CRITICAL)
+    asyncio.run(main())

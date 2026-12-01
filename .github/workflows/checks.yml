@@ -21,3 +21,20 @@ jobs:
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m ruff check custom_components tests
       - run: python -m pytest -q
+
+  home-assistant:
+    name: Home Assistant setup (${{ matrix.version }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        version: ["2026.8.1", "2026.11.3"]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker run --rm --network none -e PYTHONPATH=/src \
+            --volume "$PWD:/src:ro" --entrypoint sh \
+            ghcr.io/home-assistant/home-assistant:${{ matrix.version }} -ec '
+              python /src/tests/gree/ha_wizard_smoke.py wizard /tmp/gree-wizard
+              python /src/tests/gree/ha_wizard_smoke.py import /tmp/gree-import
+              python /src/tests/gree/ha_wizard_smoke.py after_import /tmp/gree-import
+            '

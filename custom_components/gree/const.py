@@ -5,6 +5,19 @@ from datetime import timedelta
 DOMAIN = "gree"
 DATA_COORDINATORS = "coordinators"
 DATA_QUERY_TARGETS = "query_targets"
+DATA_YAML_CONTROLLERS = "yaml_controllers"
+
+CONF_TARGET_TEMP_STEP = "target_temp_step"
+CONF_TEMP_SENSOR = "temp_sensor"
+CONF_ENCRYPTION_KEY = "encryption_key"
+CONF_UID = "uid"
+CONF_ENCRYPTION_VERSION = "encryption_version"
+CONF_DISABLE_AVAILABLE_CHECK = "disable_available_check"
+CONF_MAX_ONLINE_ATTEMPTS = "max_online_attempts"
+CONF_ZONE_ID = "zone_id"
+CONF_MASTER = "master"
+CONF_DUCTED = "ducted_zone_control"
+ZONE_SUBENTRY = "zone"
 
 DEFAULT_NAME = "Gree Ducted Heatpump Zone"
 DEFAULT_PORT = 7000

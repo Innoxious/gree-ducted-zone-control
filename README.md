@@ -4,9 +4,8 @@ A locally maintained Home Assistant custom integration for Gree ducted heat
 pumps with a zone controller. It communicates directly with the controller over
 encrypted UDP on port 7000 and does not require a Gree cloud account.
 
-Version 3.2.0 adds command readback verification to the learned-key recovery and
-bounded diagnostic action introduced in 3.1.0. The integration has been tested
-with Home Assistant 2026.8.1 and 2026.9.4.
+Version 3.3.0 adds an in-app setup wizard for controllers and room zones.
+Existing YAML installations can use the wizard to import their settings.
 
 ## Hardware compatibility
 
@@ -47,33 +46,62 @@ Compatibility may vary with the Wi-Fi module and firmware.
 
 ## Installation
 
-The integration retains the domain `gree` and existing zone unique IDs for
-compatibility. It occupies the same domain as Home Assistant's built-in Gree
-integration and the RobHofmann custom integration; choose one implementation
-for that domain. This is a YAML platform, without a UI configuration flow.
+The integration shares the `gree` domain with built-in Gree Climate and the
+RobHofmann custom integration. Use one implementation for that domain. Back up
+any existing `custom_components/gree` directory outside `custom_components`
+before replacing it.
 
-### HACS
+### Marketplace · Home Assistant 2026.11 and later
 
-1. If you already have a `custom_components/gree` directory, back it up outside
-   `custom_components`. If HACS manages a different Gree integration, remove that
-   integration from HACS before installing this one.
-2. In HACS, open the three-dot menu and select **Custom repositories**.
-3. Add `https://github.com/Innoxious/gree-ducted-zone-control` with type **Integration**.
-4. Open **Gree Ducted Zone Control** in HACS and download it.
-5. Add or retain the YAML configuration below, check the Home Assistant
-   configuration, and restart Home Assistant.
+1. Open **Settings → Marketplace → Add from link**.
+2. Connect GitHub if prompted, then enter
+   `https://github.com/Innoxious/gree-ducted-zone-control`.
+3. Install **Gree Ducted Zone Control**, then restart Home Assistant.
+
+### HACS · Home Assistant 2026.8 through 2026.10
+
+1. Open HACS and select **Custom repositories** from the three-dot menu.
+2. Add `https://github.com/Innoxious/gree-ducted-zone-control` as an **Integration**.
+3. Download **Gree Ducted Zone Control**, then restart Home Assistant.
 
 ### Manual installation
 
-1. Download the source archive from the [latest release](https://github.com/Innoxious/gree-ducted-zone-control/releases/latest).
-2. If you already have a `custom_components/gree` directory, back it up outside
-   `custom_components` and remove it from there before copying the new files.
-3. Copy the release's `custom_components/gree` directory to your Home Assistant
-   `/config/custom_components/gree` directory.
-4. Add or retain the YAML configuration below, check the Home Assistant
-   configuration, and restart Home Assistant.
+1. Download and extract the source archive from the [latest release](https://github.com/Innoxious/gree-ducted-zone-control/releases/latest).
+2. Copy its `custom_components/gree` directory to `/config/custom_components/gree`
+   in Home Assistant. Move an existing copy out of `custom_components` before copying.
+3. Restart Home Assistant.
 
-## Configuration
+### Set up a controller and rooms
+
+1. On your router, find the local IP address of the Gree Wi-Fi module in the
+   connected devices list. Note its MAC address in case automatic lookup fails.
+   A DHCP reservation keeps the IP address stable.
+2. Open **Settings → Devices & services → Add integration** and select **Gree
+   Ducted Zone Control**. Enter the module IP or hostname. The wizard can
+   look up the MAC address or accept it manually.
+3. Select **Add a room** for each room you want to control. Use the zone number
+   shown on the Gree wall controller and give it a name. A Home Assistant
+   temperature sensor is optional. Select **Finish setup** when ready.
+4. Verify that **Devices & services** shows one master climate entity and one
+   per room you added. The master sets heating, cooling and fan speed. Room
+   entities enable their zones and set room target temperatures.
+
+Use the integration’s room controls under **Devices & services** to add or
+edit rooms later. The controller setup form has an **Advanced connection
+settings** section for custom UDP ports and encryption settings.
+
+### Move an existing YAML setup to the wizard
+
+1. After upgrading, open **Add integration → Gree Ducted Zone Control** and choose
+   **Import existing YAML**. Select the controller and review the room count.
+2. After saving, the imported entry waits for you to remove that controller's
+   `platform: gree` entries from YAML. Back up your YAML first. Keep unrelated
+   climate entries in the file.
+3. In **Developer tools → YAML**, check the configuration and restart Home
+   Assistant. The imported entry takes over with the same climate entity IDs.
+   Verify each room before removing your backup.
+
+## YAML configuration
 
 In `configuration.yaml`:
 
@@ -221,7 +249,8 @@ The tests load the protocol modules without installing Home Assistant. The
 `tests/gree/live_probe.py` script is an optional read-only hardware probe; it
 requires the repository root on `PYTHONPATH`, reads the controller host and MAC
 from standard input, and sends bind/status requests. CI does not run it or
-contact hardware.
+contact hardware. The `Home Assistant setup` CI job tests the wizard, room
+reloads and YAML import on Home Assistant with a simulated UDP controller.
 
 ## Origin and license
 

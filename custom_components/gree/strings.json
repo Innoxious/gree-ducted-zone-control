@@ -14,5 +14,139 @@
         }
       }
     }
+  },
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Gree Ducted Zone Control",
+        "menu_options": {
+          "connect": "Connect a new controller",
+          "import_yaml": "Import existing YAML"
+        }
+      },
+      "connect": {
+        "title": "Connect the Gree controller",
+        "description": "Enter the local address of the Gree Wi-Fi module. You can find it in your router’s connected devices list. Leave the MAC address blank to try automatic lookup.",
+        "data": {
+          "host": "IP address or hostname",
+          "mac": "Wi-Fi module MAC address",
+          "name": "Controller name"
+        },
+        "data_description": {
+          "mac": "Use the physical Wi-Fi module’s 12-digit MAC address without a zone suffix."
+        },
+        "sections": {
+          "advanced": {
+            "name": "Advanced connection settings",
+            "data": {
+              "port": "UDP port",
+              "encryption_version": "Encryption version",
+              "encryption_key": "Encryption key"
+            },
+            "data_description": {
+              "encryption_version": "Use 1 for AES-ECB or 2 for AES-GCM.",
+              "encryption_key": "Leave blank to obtain the controller key automatically."
+            }
+          }
+        }
+      },
+      "rooms": {
+        "title": "Set up room zones",
+        "description": "Added {count} rooms. Add another room or finish setup.",
+        "menu_options": {
+          "add_room": "Add a room",
+          "finish": "Finish setup"
+        }
+      },
+      "add_room": {
+        "title": "Add a room",
+        "data": {
+          "zone_id": "Zone number",
+          "name": "Room name",
+          "temp_sensor": "Temperature sensor"
+        },
+        "data_description": {
+          "zone_id": "Use the zone number shown on your Gree wall controller.",
+          "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature."
+        }
+      },
+      "import_yaml": {
+        "title": "Import existing YAML",
+        "data": {
+          "mac": "Controller"
+        }
+      },
+      "confirm_import": {
+        "title": "Review YAML import",
+        "description": "The wizard will copy the master and {count} rooms. Your YAML stays active until you remove only this controller’s Gree entries from your YAML and restart Home Assistant. Home Assistant will then load the saved configuration."
+      }
+    },
+    "error": {
+      "duplicate_zone": "This zone number is already in use.",
+      "invalid_room": "The controller did not return a valid status for this room. Check its zone number and that the controller is online.",
+      "name_required": "Enter a name.",
+      "invalid_host": "Enter a local IP address or hostname.",
+      "mac_required": "Automatic lookup did not return a MAC address. Check the address or enter the Wi-Fi module’s MAC address manually.",
+      "invalid_mac": "Enter a 12-digit MAC address.",
+      "invalid_key": "The key must be 16 bytes.",
+      "cannot_connect": "Could not reach the controller. Check its address and UDP port.",
+      "encryption_failed": "Could not read the controller’s encrypted status. Check the encryption settings.",
+      "invalid_controller": "The device did not return the expected ducted master status. Check that this is a Gree Zone Control System."
+    },
+    "abort": {
+      "already_configured": "This controller is already set up.",
+      "use_yaml_import": "This controller already runs from YAML. Start setup again and choose Import existing YAML.",
+      "invalid_yaml": "The YAML needs one master and a different zone number for each room.",
+      "inconsistent_yaml": "Every zone on this controller must use the same address, port, timeout and encryption settings before it can be imported."
+    }
+  },
+  "config_subentries": {
+    "zone": {
+      "entry_type": "Room",
+      "initiate_flow": {
+        "user": "Add a room"
+      },
+      "step": {
+        "user": {
+          "title": "Add a room",
+          "data": {
+            "zone_id": "Zone number",
+            "name": "Room name",
+            "temp_sensor": "Temperature sensor"
+          },
+          "data_description": {
+            "zone_id": "Use the zone number shown on your Gree wall controller.",
+            "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature."
+          }
+        },
+        "reconfigure": {
+          "title": "Edit room",
+          "data": {
+            "name": "Room name",
+            "temp_sensor": "Temperature sensor"
+          },
+          "data_description": {
+            "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature."
+          }
+        }
+      },
+      "error": {
+        "duplicate_zone": "This zone number is already in use.",
+        "invalid_room": "The controller did not return a valid status for this room. Check its zone number and that the controller is online.",
+        "name_required": "Enter a name."
+      },
+      "abort": {
+        "controller_unavailable": "Load the controller before adding a room.",
+        "reconfigure_successful": "The room settings were updated."
+      }
+    }
+  },
+  "exceptions": {
+    "yaml_active": {
+      "message": "This controller is still configured in YAML. Remove its Gree entries from YAML and restart Home Assistant to activate the imported setup."
+    },
+    "other_gree_entry": {
+      "message": "This entry was created by another Gree integration. This ducted integration needs its own setup."
+    }
   }
 }

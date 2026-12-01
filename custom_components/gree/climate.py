@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
@@ -24,15 +25,26 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     UnitOfTemperature,
 )
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback, AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
+    CONF_DISABLE_AVAILABLE_CHECK,
+    CONF_DUCTED,
+    CONF_ENCRYPTION_KEY,
+    CONF_ENCRYPTION_VERSION,
+    CONF_MASTER,
+    CONF_MAX_ONLINE_ATTEMPTS,
+    CONF_TARGET_TEMP_STEP,
+    CONF_TEMP_SENSOR,
+    CONF_UID,
+    CONF_ZONE_ID,
     DATA_COORDINATORS,
     DATA_QUERY_TARGETS,
     DEFAULT_MAX_ONLINE_ATTEMPTS,
@@ -45,21 +57,12 @@ from .const import (
     MAX_TEMP,
     MIN_TEMP,
 )
-from .coordinator import GreeDuctedCoordinator, ZoneConfig, ZoneSnapshot
+from .configuration import controller_mac, make_client, zone_config
+from .coordinator import GreeDuctedCoordinator, ZoneSnapshot
 from .exceptions import GreeError
-from .protocol import GreeDuctedClient
 
 _LOGGER = logging.getLogger(__name__)
-
-CONF_TARGET_TEMP_STEP = "target_temp_step"
-CONF_TEMP_SENSOR = "temp_sensor"
-CONF_ENCRYPTION_KEY = "encryption_key"
-CONF_UID = "uid"
-CONF_ENCRYPTION_VERSION = "encryption_version"
-CONF_DISABLE_AVAILABLE_CHECK = "disable_available_check"
-CONF_MAX_ONLINE_ATTEMPTS = "max_online_attempts"
-CONF_ZONE_ID = "zone_id"
-CONF_MASTER = "master"
+_HAS_NATIVE_TEMPERATURE = hasattr(ClimateEntity, "native_temperature_unit")
 
 # Retained in the schema so existing YAML does not unexpectedly stop loading.
 # The live ducted controller does not expose these conventional Gree fields.
@@ -113,7 +116,14 @@ async def async_setup_platform(
     """Set up one YAML-defined ducted zone."""
     host = config[CONF_HOST]
     port = config[CONF_PORT]
-    mac = config[CONF_MAC].replace(":", "").replace("-", "").lower()
+    mac = controller_mac(config[CONF_MAC])
+    if any(
+        entry.data.get(CONF_DUCTED)
+        and entry.unique_id == mac
+        and entry.state is ConfigEntryState.LOADED
+        for entry in hass.config_entries.async_entries(DOMAIN)
+    ):
+        return
     encryption_version = config[CONF_ENCRYPTION_VERSION]
     uid = config[CONF_UID]
     controller_key = (host, port, mac, encryption_version, uid)
@@ -124,29 +134,12 @@ async def async_setup_platform(
     )
     coordinator = coordinators.get(controller_key)
     if coordinator is None:
-        coordinator = GreeDuctedCoordinator(
-            hass,
-            GreeDuctedClient(
-                host,
-                port,
-                mac,
-                timeout=config[CONF_TIMEOUT],
-                encryption_version=encryption_version,
-                encryption_key=config.get(CONF_ENCRYPTION_KEY),
-                uid=uid,
-            ),
-        )
+        coordinator = GreeDuctedCoordinator(hass, make_client(config))
         coordinators[controller_key] = coordinator
         coordinator.start()
 
     zone_id = config[CONF_ZONE_ID]
-    coordinator.register_zone(
-        ZoneConfig(
-            zone_id=zone_id,
-            master=config[CONF_MASTER],
-            max_failures=config[CONF_MAX_ONLINE_ATTEMPTS],
-        )
-    )
+    coordinator.register_zone(zone_config(config))
 
     configured_legacy_options = [
         option for option in LEGACY_HELPER_OPTIONS if config.get(option) is not None
@@ -159,19 +152,36 @@ async def async_setup_platform(
             ", ".join(configured_legacy_options),
         )
 
-    async_add_entities(
-        [
-            GreeDuctedClimate(
-                coordinator=coordinator,
-                name=config[CONF_NAME],
-                mac=mac,
-                zone_id=zone_id,
-                master=config[CONF_MASTER],
-                target_temperature_step=config[CONF_TARGET_TEMP_STEP],
-                temp_sensor_entity_id=config.get(CONF_TEMP_SENSOR),
-                disable_available_check=config[CONF_DISABLE_AVAILABLE_CHECK],
-            )
-        ]
+    async_add_entities([_zone_entity(coordinator, config)])
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry[GreeDuctedCoordinator],
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Publish the controller and each room using the same identities as YAML."""
+    coordinator = entry.runtime_data
+    async_add_entities([_zone_entity(coordinator, entry.data[CONF_MASTER])])
+    for subentry in entry.subentries.values():
+        async_add_entities(
+            [_zone_entity(coordinator, subentry.data)],
+            config_subentry_id=subentry.subentry_id,
+        )
+
+
+def _zone_entity(
+    coordinator: GreeDuctedCoordinator, config: Mapping[str, Any]
+) -> GreeDuctedClimate:
+    return GreeDuctedClimate(
+        coordinator=coordinator,
+        name=config[CONF_NAME],
+        mac=coordinator.client.mac,
+        zone_id=config[CONF_ZONE_ID],
+        master=config.get(CONF_MASTER, False),
+        target_temperature_step=config.get(CONF_TARGET_TEMP_STEP, DEFAULT_TARGET_TEMP_STEP),
+        temp_sensor_entity_id=config.get(CONF_TEMP_SENSOR),
+        disable_available_check=config.get(CONF_DISABLE_AVAILABLE_CHECK, False),
     )
 
 
@@ -179,7 +189,10 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
     """A master or room-zone climate entity."""
 
     _attr_should_poll = False
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    if _HAS_NATIVE_TEMPERATURE:
+        _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    else:
+        _attr_temperature_unit = UnitOfTemperature.CELSIUS
 
     def __init__(
         self,
@@ -225,17 +238,21 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         return self.coordinator.zone_available(self._zone_id)
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return an explicitly configured external sensor temperature."""
         return self._external_temperature
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the decoded zone setpoint."""
         if self._master:
             return None
         value = self._value("StTem")
         return float(value) + MIN_TEMP if value is not None else None
+
+    if not _HAS_NATIVE_TEMPERATURE:
+        current_temperature = native_current_temperature
+        target_temperature = native_target_temperature
 
     @property
     def min_temp(self) -> float:

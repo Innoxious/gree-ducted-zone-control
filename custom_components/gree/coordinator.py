@@ -67,7 +67,7 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
         super().__init__(
             hass,
             _LOGGER,
-            name=f"Gree ducted {client.mac}",
+            name="Gree ducted",
             update_interval=None,
             always_update=True,
         )
@@ -75,45 +75,77 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
         self.data = {}
         self._zones: dict[int, ZoneConfig] = {}
         self._request_lock = asyncio.Lock()
-        self._start_registered = False
+        self._unsub_start = None
+        self._initial_refresh = None
+        self._refresh_task = None
         self._unsub_interval = None
         self._controller_failure_polls = 0
         self._refresh_running = False
+        self._stopped = False
 
     def start(self) -> None:
-        """Start one explicit polling timer for this YAML-defined controller."""
-        if self._start_registered:
-            return
-        self._start_registered = True
-        async_at_start(self.hass, self._start_interval)
+        """Start one explicit polling timer for this controller."""
+        if self._unsub_start is None and self._unsub_interval is None:
+            self._unsub_start = async_at_start(self.hass, self._start_interval)
 
     @callback
     def _start_interval(self, hass: HomeAssistant) -> None:
         """Attach the interval after Home Assistant reaches its running state."""
+        self._unsub_start = None
+        if self._stopped:
+            return
         self._unsub_interval = async_track_time_interval(
             hass,
             self._async_interval_refresh,
             POLL_INTERVAL,
-            name=f"Gree ducted {self.client.mac}",
+            name="Gree ducted",
             cancel_on_shutdown=True,
         )
-        hass.async_create_task(
+        self._initial_refresh = hass.async_create_task(
             self._async_interval_refresh(dt_util.utcnow()),
-            f"Initial Gree ducted refresh {self.client.mac}",
+            "Initial Gree ducted refresh",
         )
+
+    async def async_stop(self) -> None:
+        """Cancel scheduled and in-flight polls before the controller is reloaded."""
+        self._stopped = True
+        if self._unsub_start is not None:
+            self._unsub_start()
+            self._unsub_start = None
+        if self._unsub_interval is not None:
+            self._unsub_interval()
+            self._unsub_interval = None
+        tasks = {self._initial_refresh, self._refresh_task} - {None}
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        async with self._request_lock:
+            self._initial_refresh = None
+
+    def _check_running(self) -> None:
+        if self._stopped:
+            raise GreeCommunicationError("Controller is being reloaded")
 
     async def _async_interval_refresh(self, now: datetime) -> None:
         """Refresh all zones on the shared interval."""
-        if self._refresh_running:
+        if self._stopped or self._refresh_running:
             return
         self._refresh_running = True
+        self._refresh_task = asyncio.current_task()
         try:
             self.async_set_updated_data(await self._async_update_data())
         finally:
+            self._refresh_task = None
             self._refresh_running = False
 
+    async def async_validate_room(self, zone_id: int) -> None:
+        """Check a proposed room using the active controller's request lock."""
+        async with self._request_lock:
+            self._check_running()
+            await self.client.async_validate_zone(zone_id, master=False)
+
     def register_zone(self, config: ZoneConfig) -> None:
-        """Register a YAML-defined zone with this controller."""
+        """Register a configured zone with this controller."""
         existing = self._zones.get(config.zone_id)
         if existing is not None and existing != config:
             raise ValueError(
@@ -145,7 +177,7 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             try:
                 await self._async_bind_with_retry()
             except GreeError as err:
-                _LOGGER.warning("Unable to bind to Gree controller: %s", err)
+                _LOGGER.warning("Unable to bind to Gree controller: %s", type(err).__name__)
                 return {
                     config.zone_id: self._failed_snapshot(config.zone_id, err)
                     for config in zone_configs
@@ -216,6 +248,7 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
                     # Release the shared lock between reads so normal control and
                     # polling can proceed. Diagnostics never retry commands.
                     async with self._request_lock:
+                        self._check_running()
                         attempted += 1
                         try:
                             async with asyncio.timeout(QUERY_REQUEST_TIMEOUT):

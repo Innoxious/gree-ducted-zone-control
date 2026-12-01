@@ -18,9 +18,11 @@ from .const import (
     GCM_IV,
     GENERIC_ECB_KEY,
     GENERIC_GCM_KEY,
+    MASTER_REQUIRED_COLUMNS,
     MAX_PROPERTY_NAME_LENGTH,
     MAX_STATUS_BYTES,
     MAX_STATUS_COLUMNS,
+    ZONE_REQUIRED_COLUMNS,
 )
 from .exceptions import (
     GreeCommunicationError,
@@ -137,6 +139,34 @@ class GreeDuctedClient:
                 )
             values.update(self.align_status_response(inner, columns))
         return values
+
+    @classmethod
+    async def async_discover_mac(
+        cls, host: str, port: int, *, timeout: float, encryption_version: int
+    ) -> str:
+        """Read the base MAC from a directed Gree discovery response."""
+        client = cls(host, port, "", timeout=timeout, encryption_version=encryption_version)
+        try:
+            packet = json.loads(await client._async_exchange(b'{"t":"scan"}'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            raise GreeProtocolError("Controller returned invalid discovery data") from err
+        if not isinstance(packet, dict):
+            raise GreeProtocolError("Controller returned invalid discovery data")
+        if packet.get("t") == "pack":
+            key = GENERIC_ECB_KEY if encryption_version == 1 else GENERIC_GCM_KEY
+            packet = client._decode_outer(packet, key)
+        mac = packet.get("mac")
+        if packet.get("t") != "dev" or not isinstance(mac, str):
+            raise GreeProtocolError("Discovery did not identify a Gree controller")
+        return mac
+
+    async def async_validate_zone(self, zone_id: int, *, master: bool) -> None:
+        """Check that a controller or room provides the expected status fields."""
+        required = MASTER_REQUIRED_COLUMNS if master else ZONE_REQUIRED_COLUMNS
+        values = await self.async_get_status(zone_id, sorted(required))
+        self.require_columns(values, required)
+        if any(type(values[field]) is not int for field in required):
+            raise GreeProtocolError("Controller returned invalid zone status values")
 
     def _status_request(self, zone_id: int, columns: Sequence[str]) -> dict[str, Any]:
         return {
