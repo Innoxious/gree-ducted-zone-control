@@ -359,6 +359,22 @@ async def new_controller(hass, port, controller):
     assert device.sw_version == "1.27" and controller.firmware_reads == 1
     assert device.serial_number is None and not device.connections
 
+    before = dict(entry.subentries)
+    preview = await setup_flow(hass)
+    assert "preview" in preview["menu_options"]
+    for values, step in [
+        ({"next_step_id": "preview"}, "preview"),
+        ({"controller": entry.entry_id}, "select_rooms"),
+        ({"zones": ["1"]}, "name_room"),
+    ]:
+        preview = await hass.config_entries.flow.async_configure(preview["flow_id"], values)
+        assert preview["step_id"] == step, preview
+    end = await hass.config_entries.flow.async_configure(
+        preview["flow_id"], {"name": "Preview only", "always_open": False}
+    )
+    assert end["reason"] == "preview_complete", end
+    assert dict(entry.subentries) == before
+    assert len(hass.config_entries.async_entries("gree")) == 1
     await check_auto_mode(hass, entry.runtime_data)
     await check_dry_mode(hass, entry.runtime_data)
     await check_always_open(hass, "climate.first_room")
@@ -498,7 +514,7 @@ async def main():
                 assert not hass.data["gree"].get("coordinators")
                 assert hass.states.get("climate.legacy_room_2") is None
             assert controller.commands == 0
-            assert controller.discoveries == (3 if scenario == "wizard" else 0)
+            assert controller.discoveries == (4 if scenario == "wizard" else 0)
             print(f"Passed Gree setup scenario: {scenario}")
     finally:
         transport.close()

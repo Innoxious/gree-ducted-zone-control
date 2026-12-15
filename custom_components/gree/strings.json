@@ -35,7 +35,8 @@
         "title": "Set up Gree Ducted Zone Control",
         "menu_options": {
           "connect": "Connect a new controller",
-          "import_yaml": "Import existing YAML"
+          "import_yaml": "Import existing YAML",
+          "preview": "Preview room discovery"
         }
       },
       "connect": {
@@ -119,6 +120,13 @@
       "confirm_import": {
         "title": "Review YAML import",
         "description": "The wizard will copy the master and {count} rooms. Your YAML stays active until you remove only this controller’s Gree entries from your YAML and restart Home Assistant. Home Assistant will then load the saved configuration."
+      },
+      "preview": {
+        "title": "Preview room discovery",
+        "description": "Try the setup wizard on an existing controller. Select and name rooms to check discovery. Nothing will be saved or changed.",
+        "data": {
+          "controller": "Controller"
+        }
       }
     },
     "error": {
@@ -139,7 +147,10 @@
       "use_yaml_import": "This controller already runs from YAML. Start setup again and choose Import existing YAML.",
       "invalid_yaml": "The YAML needs one master and a different zone number for each room.",
       "inconsistent_yaml": "Every zone on this controller must use the same address, port, timeout and encryption settings before it can be imported.",
-      "invalid_yaml_limits": "Use one consistent set of room limits for this controller. Choose limits from 16 to 30°C in 0.5°C steps. The minimum must be lower than the maximum."
+      "invalid_yaml_limits": "Use one consistent set of room limits for this controller. Choose limits from 16 to 30°C in 0.5°C steps. The minimum must be lower than the maximum.",
+      "preview_complete": "Preview complete. Your controller and rooms are unchanged.",
+      "preview_empty": "The controller returned no room numbers. Your setup is unchanged.",
+      "preview_unavailable": "Could not discover rooms. Check that the controller is online and try again."
     }
   },
   "options": {

@@ -123,6 +123,7 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._client: GreeDuctedClient | None = None
         self._rooms: list[config_entries.ConfigSubentryData] = []
         self._pending_rooms: list[int] = []
+        self._preview_entry = None
 
     @property
     def _yaml_controllers(self) -> dict[str, list[dict[str, Any]]]:
@@ -130,11 +131,35 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(self, user_input=None):
         """Choose between a fresh setup and importing existing YAML."""
+        choices = ["connect"]
         if self._yaml_controllers:
-            return self.async_show_menu(
-                step_id="user", menu_options=["connect", "import_yaml"]
-            )
+            choices.append("import_yaml")
+        if self._loaded_controllers():
+            choices.append("preview")
+        if len(choices) > 1:
+            return self.async_show_menu(step_id="user", menu_options=choices)
         return await self.async_step_connect()
+
+    def _loaded_controllers(self):
+        return {
+            entry.entry_id: entry for entry in self._async_current_entries()
+            if entry.data.get(CONF_DUCTED)
+            and entry.state is config_entries.ConfigEntryState.LOADED
+        }
+
+    async def async_step_preview(self, user_input=None):
+        """Try discovery and naming without creating a duplicate or editing rooms."""
+        entries = self._loaded_controllers()
+        if user_input is None:
+            choices = {key: entry.title for key, entry in entries.items()}
+            return self.async_show_form(
+                step_id="preview",
+                data_schema=vol.Schema({vol.Required("controller"): vol.In(choices)}),
+            )
+        self._preview_entry = entries.get(user_input["controller"])
+        if self._preview_entry is None:
+            return self.async_abort(reason="preview_unavailable")
+        return await self.async_step_select_rooms()
 
     async def async_step_connect(self, user_input=None):
         """Find and check the controller at the selected address."""
@@ -211,13 +236,20 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return await self.async_step_name_room()
             return await self.async_step_rooms()
 
-        assert self._client is not None
         try:
-            self._pending_rooms = await self._client.async_discover_rooms()
+            if self._preview_entry is not None:
+                self._pending_rooms = await self._preview_entry.runtime_data.async_discover_rooms()
+            else:
+                assert self._client is not None
+                self._pending_rooms = await self._client.async_discover_rooms()
         except GreeError:
+            if self._preview_entry is not None:
+                return self.async_abort(reason="preview_unavailable")
             # Some controllers support status reads but not subDev.
             return await self.async_step_rooms()
         if not self._pending_rooms:
+            if self._preview_entry is not None:
+                return self.async_abort(reason="preview_empty")
             return await self.async_step_rooms()
         options = {str(zone): f"Zone {zone}" for zone in self._pending_rooms}
         return self.async_show_form(
@@ -253,6 +285,8 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_rooms(self, user_input=None):
         """Let the installer add rooms individually or finish setup."""
+        if self._preview_entry is not None:
+            return self.async_abort(reason="preview_complete")
         return self.async_show_menu(
             step_id="rooms",
             menu_options=["add_room", "finish"],
@@ -277,9 +311,14 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = _room_error(data, {room["data"][CONF_ZONE_ID] for room in self._rooms})
         if errors:
             return errors
-        assert self._client is not None
         try:
-            await self._client.async_validate_zone(data[CONF_ZONE_ID], master=False)
+            if self._preview_entry is not None:
+                if self._preview_entry.state is not config_entries.ConfigEntryState.LOADED:
+                    return {"base": "invalid_room"}
+                await self._preview_entry.runtime_data.async_validate_room(data[CONF_ZONE_ID])
+            else:
+                assert self._client is not None
+                await self._client.async_validate_zone(data[CONF_ZONE_ID], master=False)
         except GreeError:
             return {"base": "invalid_room"}
         self._rooms.append(_zone_subentry({**data, CONF_NAME: data[CONF_NAME].strip()}))

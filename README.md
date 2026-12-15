@@ -101,6 +101,13 @@ Use the integration’s room controls under **Devices & services** to add or
 edit rooms later. The controller setup form has an **Advanced connection
 settings** section for custom UDP ports and encryption settings.
 
+### Preview discovery on an existing controller
+
+Go to **Settings → Devices & services → Add integration → Gree Ducted Zone
+Control → Preview room discovery**. Choose your configured controller, select
+rooms and try naming them. The preview reads the controller and discards the
+form entries. Use the existing integration’s room controls for permanent edits.
+
 ### Configure room controls
 
 - Set the controller's minimum and maximum room targets during setup or use
