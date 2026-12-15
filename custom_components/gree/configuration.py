@@ -6,6 +6,7 @@ from typing import Any
 from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PORT, CONF_TIMEOUT
 
 from .const import (
+    CONF_ALWAYS_OPEN,
     CONF_DISABLE_AVAILABLE_CHECK,
     CONF_ENCRYPTION_KEY,
     CONF_ENCRYPTION_VERSION,
@@ -28,7 +29,7 @@ CONTROLLER_FIELDS = (
 )
 ZONE_FIELDS = (
     CONF_NAME, CONF_ZONE_ID, CONF_MASTER, CONF_TEMP_SENSOR, CONF_TARGET_TEMP_STEP,
-    CONF_MAX_ONLINE_ATTEMPTS, CONF_DISABLE_AVAILABLE_CHECK,
+    CONF_MAX_ONLINE_ATTEMPTS, CONF_DISABLE_AVAILABLE_CHECK, CONF_ALWAYS_OPEN,
 )
 
 
@@ -56,4 +57,5 @@ def zone_config(config: Mapping[str, Any]) -> ZoneConfig:
         zone_id=config[CONF_ZONE_ID],
         master=config.get(CONF_MASTER, False),
         max_failures=config.get(CONF_MAX_ONLINE_ATTEMPTS, DEFAULT_MAX_ONLINE_ATTEMPTS),
+        always_open=config.get(CONF_ALWAYS_OPEN, False),
     )

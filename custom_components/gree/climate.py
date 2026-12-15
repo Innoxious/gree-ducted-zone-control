@@ -35,6 +35,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.unit_conversion import TemperatureConverter
 
 from .const import (
+    CONF_ALWAYS_OPEN,
     CONF_DISABLE_AVAILABLE_CHECK,
     CONF_DUCTED,
     CONF_ENCRYPTION_KEY,
@@ -93,6 +94,7 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Required(CONF_MAC): cv.string,
         vol.Required(CONF_ZONE_ID): vol.All(vol.Coerce(int), vol.Range(min=0, max=99)),
         vol.Optional(CONF_MASTER, default=False): cv.boolean,
+        vol.Optional(CONF_ALWAYS_OPEN, default=False): cv.boolean,
         vol.Optional(CONF_TIMEOUT, default=DEFAULT_TIMEOUT): vol.Coerce(float),
         vol.Optional(
             CONF_TARGET_TEMP_STEP, default=DEFAULT_TARGET_TEMP_STEP
@@ -215,13 +217,14 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         self._attr_unique_id = f"climate.gree_{mac}_{zone_id}"
         self._zone_id = zone_id
         self._master = master
+        self._always_open = coordinator.zone_always_open(zone_id)
         self._attr_target_temperature_step = target_temperature_step
         self._temp_sensor_entity_id = temp_sensor_entity_id
         self._disable_available_check = disable_available_check
         self._external_temperature: float | None = None
 
-        self._attr_hvac_modes = (
-            [
+        if master:
+            self._attr_hvac_modes = [
                 HVACMode.AUTO,
                 HVACMode.COOL,
                 HVACMode.HEAT,
@@ -229,9 +232,10 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
                 HVACMode.FAN_ONLY,
                 HVACMode.OFF,
             ]
-            if master
-            else [HVACMode.OFF, HVACMode.AUTO]
-        )
+        elif self._always_open:
+            self._attr_hvac_modes = [HVACMode.AUTO]
+        else:
+            self._attr_hvac_modes = [HVACMode.OFF, HVACMode.AUTO]
 
     @property
     def available(self) -> bool:
@@ -300,6 +304,9 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
 
     @property
     def supported_features(self) -> ClimateEntityFeature:
+        if self._always_open:
+            return (ClimateEntityFeature(0) if self.coordinator.master_in_auto
+                    else ClimateEntityFeature.TARGET_TEMPERATURE)
         features = ClimateEntityFeature.TURN_ON | ClimateEntityFeature.TURN_OFF
         if not self._master:
             if not self.coordinator.master_in_auto:
@@ -335,6 +342,8 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
                 self._update_external_temperature(state)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
+        if self._always_open and kwargs.get("hvac_mode") == HVACMode.OFF:
+            raise HomeAssistantError("Cannot turn off an always-open room")
         temperature = kwargs.get(ATTR_TEMPERATURE)
         if temperature is None or self._master or self._value("Pow") == 0:
             return
@@ -375,7 +384,7 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         await self._async_command({"Pow": 1})
 
     async def async_turn_off(self) -> None:
-        await self._async_command({"Pow": 0})
+        await self.async_set_hvac_mode(HVACMode.OFF)
 
     async def _async_command(self, changes: dict[str, int | float]) -> None:
         try:

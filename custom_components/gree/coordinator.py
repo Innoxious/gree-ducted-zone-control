@@ -57,6 +57,7 @@ class ZoneConfig:
     zone_id: int
     master: bool
     max_failures: int
+    always_open: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +177,11 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
         master = self._master_config()
         snapshot = self.zone_snapshot(master.zone_id) if master else None
         return snapshot is not None and master_mode(snapshot.values) == "auto"
+
+    def zone_always_open(self, zone_id: int) -> bool:
+        """Return the installer's room setting, independent of reported power."""
+        config = self._zones[zone_id]
+        return not config.master and config.always_open
 
     def zone_available(self, zone_id: int) -> bool:
         """Return availability using validated data and per-zone failures."""
@@ -355,13 +361,22 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             raise GreeProtocolError("Command must specify supported zone settings")
         if "Mod" in changes and changes["Mod"] not in MASTER_MODE_CODES.values():
             raise GreeProtocolError("Unsupported master operating mode")
+        always_open = self.zone_always_open(zone_id)
+        if always_open and changes.get("Pow", 1) != 1:
+            raise GreeProtocolError("Cannot turn off an always-open room")
         async with self._request_lock:
+            self._check_running()
             # Room power commands carry the current StTem but do not change it.
             if "StTem" in changes:
                 await self._async_check_room_target()
             current = await self._async_poll_zone_with_retry(config)
             merged = dict(current)
             merged.update(changes)
+
+            # Even a temperature-only command carries the latest room power.
+            if always_open and merged["Pow"] != 1:
+                self._publish_zone_readback(zone_id, current)
+                raise GreeProtocolError("Always-open room did not report power on")
 
             # Recheck under the lock in case the wall controller changed mode.
             # Full master packets carry fan fields even for power-only commands.
@@ -380,6 +395,7 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
                     raise GreeProtocolError("Turbo requires active Cool or Heat mode")
 
             command = {field: merged[field] for field in command_fields}
+            self._check_running()  # Room settings may have changed during the read.
             await self.client.async_set_options(zone_id, command)
             readback = await self._async_poll_zone_with_retry(config)
             self._publish_zone_readback(zone_id, readback)

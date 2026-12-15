@@ -190,6 +190,28 @@ async def check_dry_mode(hass, coordinator):
             raise AssertionError(f"Dry accepted {speed}")
 
 
+async def check_always_open(hass, entity_id):
+    """Verify the room's HA capabilities and reject close actions without writes."""
+    attributes = hass.states.get(entity_id).attributes
+    assert attributes["hvac_modes"] == ["auto"]
+    assert attributes["supported_features"] & ClimateEntityFeature.TARGET_TEMPERATURE
+    assert not attributes["supported_features"] & ClimateEntityFeature.TURN_OFF
+    assert attributes["temperature"] == 20
+    for action, data in (
+        ("turn_off", {}),
+        ("toggle", {}),
+        ("set_hvac_mode", {"hvac_mode": "off"}),
+        ("set_temperature", {"temperature": 19, "hvac_mode": "off"}),
+    ):
+        try:
+            await hass.services.async_call(
+                "climate", action, {"entity_id": entity_id, **data}, blocking=True,
+            )
+        except HomeAssistantError:
+            continue
+        raise AssertionError(f"Always-open room accepted {action}")
+
+
 async def new_controller(hass, port):
     flow = await setup_flow(hass)
     assert flow["step_id"] == "connect", flow
@@ -204,7 +226,7 @@ async def new_controller(hass, port):
     )
     assert result["errors"] == {"base": "invalid_room"}, result
     result = await hass.config_entries.flow.async_configure(
-        flow["flow_id"], {"zone_id": 1, "name": "First room"}
+        flow["flow_id"], {"zone_id": 1, "name": "First room", "always_open": True}
     )
     assert result["step_id"] == "rooms", result
     await hass.config_entries.flow.async_configure(flow["flow_id"], {"next_step_id": "add_room"})
@@ -226,6 +248,8 @@ async def new_controller(hass, port):
 
     await check_auto_mode(hass, entry.runtime_data)
     await check_dry_mode(hass, entry.runtime_data)
+    await check_always_open(hass, "climate.first_room")
+    assert "off" in hass.states.get("climate.second_room").attributes["hvac_modes"]
 
     subentries = hass.config_entries.subentries
     zone = next(subentry for subentry in entry.subentries.values() if subentry.unique_id == "1")
@@ -233,24 +257,28 @@ async def new_controller(hass, port):
     reconfigure = await subentries.async_init(
         (entry.entry_id, "zone"), context={"source": "reconfigure", "subentry_id": zone.subentry_id}
     )
+    assert reconfigure["data_schema"]({"name": "Renamed room"})["always_open"] is True
     result = await subentries.async_configure(
-        reconfigure["flow_id"], {"name": "Renamed room", "temp_sensor": "sensor.example"}
+        reconfigure["flow_id"],
+        {"name": "Renamed room", "temp_sensor": "sensor.example", "always_open": False},
     )
     assert result["reason"] == "reconfigure_successful", result
     await wait_for(lambda: entry.runtime_data is not previous_coordinator)
     await wait_for(lambda: hass.states.is_state("climate.first_room", "auto"))
     assert previous_coordinator._stopped
     assert zone.data["temp_sensor"] == "sensor.example"
+    assert "off" in hass.states.get("climate.first_room").attributes["hvac_modes"]
 
     other_zone = next(subentry for subentry in entry.subentries.values() if subentry.unique_id == "2")
     hass.config_entries.async_remove_subentry(entry, other_zone.subentry_id)
     await wait_for(lambda: hass.states.get("climate.second_room") is None)
     add = await subentries.async_init((entry.entry_id, "zone"), context={"source": "user"})
     result = await subentries.async_configure(
-        add["flow_id"], {"zone_id": 2, "name": "Second room"}
+        add["flow_id"], {"zone_id": 2, "name": "Second room", "always_open": True}
     )
     assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY, result
     await wait_for(lambda: hass.states.is_state("climate.second_room", "auto"))
+    await check_always_open(hass, "climate.second_room")
     coordinator = entry.runtime_data
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert coordinator._stopped
@@ -305,7 +333,8 @@ async def main():
                 {"platform": "gree", "host": TCP_HOST, "port": port, "mac": MAC,
                  "zone_id": 0, "master": True, "name": "Legacy master"},
                 {"platform": "gree", "host": TCP_HOST, "port": port, "mac": MAC,
-                 "zone_id": 1, "name": "Legacy room", "temp_sensor": "sensor.example"},
+                 "zone_id": 1, "name": "Legacy room", "temp_sensor": "sensor.example",
+                 "always_open": True},
             ]
         async with running_hass(directory, configuration) as hass:
             if scenario == "wizard":
@@ -323,6 +352,7 @@ async def main():
                 assert adopted.config_entry_id == entry.entry_id
                 assert adopted.config_subentry_id in entry.subentries
                 assert entry.subentries[adopted.config_subentry_id].data["temp_sensor"] == "sensor.example"
+                await check_always_open(hass, "climate.legacy_room")
                 assert not hass.data["gree"].get("coordinators")
                 assert hass.states.get("climate.legacy_room_2") is None
             assert controller.commands == 0

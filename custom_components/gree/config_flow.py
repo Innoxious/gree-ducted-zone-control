@@ -14,6 +14,7 @@ from homeassistant.helpers import config_validation as cv, selector
 from .climate import PLATFORM_SCHEMA
 from .configuration import CONTROLLER_FIELDS, ZONE_FIELDS, controller_mac, make_client
 from .const import (
+    CONF_ALWAYS_OPEN,
     CONF_DUCTED,
     CONF_ENCRYPTION_KEY,
     CONF_ENCRYPTION_VERSION,
@@ -62,7 +63,10 @@ ROOM_FIELDS = vol.Schema(
     }
 )
 ROOM_SCHEMA = ROOM_FIELDS.extend(
-    {vol.Required(CONF_ZONE_ID): vol.All(vol.Coerce(int), vol.Range(min=1, max=99))}
+    {
+        vol.Required(CONF_ZONE_ID): vol.All(vol.Coerce(int), vol.Range(min=1, max=99)),
+        vol.Optional(CONF_ALWAYS_OPEN, default=False): bool,
+    }
 )
 
 
@@ -301,23 +305,28 @@ class GreeRoomFlow(config_entries.ConfigSubentryFlow):
         )
 
     async def async_step_reconfigure(self, user_input=None):
-        """Edit a room's label or temperature sensor while retaining its zone number."""
+        """Edit room settings while retaining the zone number."""
         subentry = self._get_reconfigure_subentry()
         errors = {}
         if user_input is not None:
             errors = _room_error(user_input, set())
             if not errors:
                 data = {**subentry.data, CONF_NAME: user_input[CONF_NAME].strip()}
+                if CONF_ALWAYS_OPEN in user_input:
+                    data[CONF_ALWAYS_OPEN] = user_input[CONF_ALWAYS_OPEN]
                 data.pop(CONF_TEMP_SENSOR, None)
                 if CONF_TEMP_SENSOR in user_input:
                     data[CONF_TEMP_SENSOR] = user_input[CONF_TEMP_SENSOR]
                 return self.async_update_and_abort(
                     self._get_entry(), subentry, title=data[CONF_NAME], data=data
                 )
+        # A name-only edit must not clear existing protection.
+        always_open = subentry.data.get(CONF_ALWAYS_OPEN, False)
+        schema = ROOM_FIELDS.extend({vol.Optional(CONF_ALWAYS_OPEN, default=always_open): bool})
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self.add_suggested_values_to_schema(
-                ROOM_FIELDS, user_input if user_input is not None else subentry.data
+                schema, user_input if user_input is not None else subentry.data
             ),
             errors=errors,
         )

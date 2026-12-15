@@ -63,11 +63,13 @@
         "data": {
           "zone_id": "Zone number",
           "name": "Room name",
-          "temp_sensor": "Temperature sensor"
+          "temp_sensor": "Temperature sensor",
+          "always_open": "Always open"
         },
         "data_description": {
           "zone_id": "Use the zone number shown on your Gree wall controller.",
-          "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature."
+          "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature.",
+          "always_open": "Select this if the Gree wall controller marks this room as always open. Home Assistant will block attempts to turn it off and keep temperature control available."
         }
       },
       "import_yaml": {
@@ -112,21 +114,25 @@
           "data": {
             "zone_id": "Zone number",
             "name": "Room name",
-            "temp_sensor": "Temperature sensor"
+            "temp_sensor": "Temperature sensor",
+            "always_open": "Always open"
           },
           "data_description": {
             "zone_id": "Use the zone number shown on your Gree wall controller.",
-            "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature."
+            "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature.",
+            "always_open": "Select this if the Gree wall controller marks this room as always open. Home Assistant will block attempts to turn it off and keep temperature control available."
           }
         },
         "reconfigure": {
           "title": "Edit room",
           "data": {
             "name": "Room name",
-            "temp_sensor": "Temperature sensor"
+            "temp_sensor": "Temperature sensor",
+            "always_open": "Always open"
           },
           "data_description": {
-            "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature."
+            "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature.",
+            "always_open": "Select this if the Gree wall controller marks this room as always open. Home Assistant will block attempts to turn it off and keep temperature control available."
           }
         }
       },

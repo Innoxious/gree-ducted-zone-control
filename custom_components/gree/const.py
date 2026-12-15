@@ -16,6 +16,7 @@ CONF_DISABLE_AVAILABLE_CHECK = "disable_available_check"
 CONF_MAX_ONLINE_ATTEMPTS = "max_online_attempts"
 CONF_ZONE_ID = "zone_id"
 CONF_MASTER = "master"
+CONF_ALWAYS_OPEN = "always_open"
 CONF_DUCTED = "ducted_zone_control"
 ZONE_SUBENTRY = "zone"
 
