@@ -216,8 +216,8 @@ the control/polling lock and releases it between candidates. It does not publish
 raw values into climate state, alter availability, write device properties,
 or scan all known names automatically. No property-query-all action is included.
 
-Status reads are split at 22 columns or 512 bytes of serialized inner JSON,
-whichever comes first. The existing 22-column normal poll remains one request.
+Status reads are split at 20 columns or 512 bytes of serialized inner JSON,
+whichever comes first. Routine polls request five fields per address. Each room still needs its own power reading.
 Limits are conservative defaults; the integration never deliberately probes
 larger requests at startup.
 

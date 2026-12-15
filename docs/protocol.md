@@ -100,7 +100,7 @@ Candidates investigated include `TemsSenOut`, `InEvaTem`,
 returned in the off/fan-only checks described below. An evaporator temperature must not automatically
 be presented as room temperature. Controller revision fields `IntProVer`,
 `MainConProVer`, and `SubConProVer` were mentioned in the ducted author's research
-but are not part of the currently validated 22-column poll:
+but are not part of the previous 22-column poll:
 https://github.com/tomikaa87/gree-remote/issues/59#issuecomment-2495886176
 
 ## Live follow-up: TemsSenOut and InEvaTem, 3 October 2026
@@ -147,7 +147,8 @@ a protocol validation failure breaks that streak. The next normal poll binds
 again. Explicit keys are retained; a failed control command is never replayed.
 Overlapping interval refreshes are skipped while one refresh is already pending.
 
-Status packets are bounded by 22 columns and 512 bytes of actual inner JSON.
+In 3.1.0 the bounds were 22 columns and 512 bytes of inner JSON. Version 3.4.0
+reduces the cap to 20 columns and requests just five per routine read.
 The manual action uses a single candidate plus the known `Pow` response check.
 An empty reply is a query error rather than proof of absent hardware. Diagnostic
 queries share the coordinator lock and yield between candidates; they never
