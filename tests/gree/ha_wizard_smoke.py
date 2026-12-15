@@ -67,7 +67,9 @@ class SimulatedController(asyncio.DatagramProtocol):
                 zone = int(message["mac"][-2:])
                 status = MASTER if zone == 0 else ROOM if zone in (1, 2) else {}
                 if zone == 1:
-                    status = {**status, "RmType": 6, "RmNum": 1}
+                    status = {**status, "RmType": 6, "RmNum": 1, "MainConProVer": 2}
+                elif zone == 2:
+                    status = {**status, "RmType": 6, "RmNum": 0, "IntProVer": 1}
                 if "hid" in message["cols"]:
                     self.firmware_reads += 1
                     if zone == 0 and self.firmware_reads == 1:
@@ -374,13 +376,17 @@ async def new_controller(hass, port, controller):
     for values, step in [
         ({"next_step_id": "preview"}, "preview"),
         ({"controller": entry.entry_id}, "select_rooms"),
-        ({"zones": ["1"]}, "name_room"),
+        ({"zones": ["1", "2"]}, "name_room"),
     ]:
         preview = await hass.config_entries.flow.async_configure(preview["flow_id"], values)
         assert preview["step_id"] == step, preview
     assert suggested_name(preview) == "Office_2"
-    end = await hass.config_entries.flow.async_configure(
+    preview = await hass.config_entries.flow.async_configure(
         preview["flow_id"], {"name": "Preview only", "always_open": False}
+    )
+    assert suggested_name(preview) == "Study_1"
+    end = await hass.config_entries.flow.async_configure(
+        preview["flow_id"], {"name": "Second preview"}
     )
     assert end["reason"] == "preview_complete", end
     assert dict(entry.subentries) == before

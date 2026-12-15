@@ -19,7 +19,9 @@ Existing climate entities keep their unique IDs. The default room limits remain
 
 ## New capabilities
 
-- Setup offers a list of detected rooms. Manual entry remains available.
+- Setup and the read-only discovery preview suggest editable room names
+  using both generations of GREE+ presets. Existing room names are preserved.
+  Manual entry remains available.
 - Compatible controllers support half-degree Celsius and whole-degree
   Fahrenheit targets. The integration verifies both parts of each setpoint.
   If rounding would exceed a configured limit, choose a nearby value inside

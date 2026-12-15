@@ -81,17 +81,49 @@ def test_no_room_candidates(devices):
      (6, True, None), (6, None, None), ("2", 0, None), ([], 0, None)],
 )
 def test_room_preset_labels(preset, number, expected):
-    assert protocol.room_name({"RmType": preset, "RmNum": number}) == expected
+    assert protocol.room_name(4, {"RmType": preset, "RmNum": number, "IntProVer": 2}) == expected
 
 
 def test_optional_name_reads_preserve_room_selection(monkeypatch):
     client = client_with_reply({})
     client.async_discover_rooms = AsyncMock(return_value=[1, 2, 3])
     client.async_get_status = AsyncMock(
-        side_effect=[exceptions.GreeTimeoutError(), {}, {"RmType": 6, "RmNum": 2}]
+        side_effect=[exceptions.GreeTimeoutError(), {}, {"RmType": 6, "RmNum": 2, "SubConProVer": 2}]
     )
     monkeypatch.setattr(protocol, "POLL_GAP_SECONDS", 0)
     assert asyncio.run(client.async_discover_room_names()) == {1: None, 2: None, 3: "Office_3"}
     client.async_get_status.assert_has_awaits(
-        [call(zone, ["RmType", "RmNum"]) for zone in (1, 2, 3)]
+        [call(zone, ("RmType", "RmNum", "IntProVer", "MainConProVer", "SubConProVer")) for zone in (1, 2, 3)]
     )
+
+
+@pytest.mark.parametrize(
+    "revision,labels",
+    [
+        (1, "Zone|Host|Guest|Bedroom|Dining|Baby|Study|Coffee|Hovel|Playroom|Kitchen|Bath|Hall|Other"),
+        (2, "Zone|Living|Lounge|Dining|Kitchen|Family|Office|Master Bedroom|Bedroom|Nursery|Guest|Media|Gym|Games|Other"),
+    ],
+)
+def test_all_room_presets(revision, labels):
+    for code, label in enumerate(labels.split("|")):
+        values = {"RmType": code, "RmNum": 7, "IntProVer": revision}
+        assert protocol.room_name(3, values) == f"{label}_{8 if code else 3}"
+
+
+@pytest.mark.parametrize("key", ["IntProVer", "MainConProVer", "SubConProVer"])
+@pytest.mark.parametrize("version", [2, 3])
+def test_any_new_protocol_selects_second_table(key, version):
+    values = {"RmType": 7, "RmNum": 0, "IntProVer": 1, "MainConProVer": 0, "SubConProVer": 1}
+    values[key] = version
+    assert protocol.room_name(4, values) == "Master Bedroom_1"
+
+
+def test_legacy_unknown_and_generic_room_names():
+    assert protocol.room_name(8, {"RmType": 0}) == "Zone_8"
+    assert protocol.room_name(2, {"RmType": 6, "RmNum": 0}) == "Study_1"
+    assert protocol.room_name(2, {"RmType": 14, "RmNum": 1}) is None
+    assert protocol.room_name(2, {"RmType": -1, "RmNum": 0}) is None
+    assert protocol.room_name(2, {"RmType": False, "RmNum": 0}) is None
+    assert protocol.room_name(2, {"RmNum": 0}) is None
+    for bad in (False, "2", -1, None, []):
+        assert protocol.room_name(1, {"RmType": 3, "RmNum": 0, "IntProVer": bad}) is None

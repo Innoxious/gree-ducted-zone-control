@@ -50,11 +50,20 @@ def test_fahrenheit_panel_examples_and_full_round_trip():
         if fahrenheit in examples:
             assert (pair["StTem"], pair["StFahFlg"]) == examples[fahrenheit]
     assert encode_setpoint(21, current) == {"StTem": 5, "StFahFlg": 1}
-    # A unit switch can retain a pair that wouldn't be sent in Fahrenheit.
-    assert decode_setpoint({**current, "StTem": 0, "StFahFlg": 0}) == pytest.approx(
-        145 / 9
-    )
-    assert decode_setpoint({**current, "StTem": 4, "StFahFlg": 0}) == 20
+
+
+def test_fahrenheit_readback_from_gree_plus():
+    """Check every 5001 picker pair independently of our encoder."""
+    # Ordered by whole °F, starting at 61. Each pair is (StTem, StFahFlg).
+    pairs = [
+        (0, 0), (1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1), (4, 0),
+        (5, 0), (5, 1), (6, 0), (6, 1), (7, 0), (7, 1), (8, 0), (8, 1),
+        (9, 0), (10, 0), (10, 1), (11, 0), (11, 1), (12, 0), (12, 1),
+        (13, 0), (13, 1), (14, 0),
+    ]
+    for fahrenheit, (raw, bit) in zip(range(61, 87), pairs, strict=True):
+        status = {"TemUnit": 1, "StTem": raw, "StFahFlg": bit}
+        assert decode_setpoint(status) == pytest.approx((fahrenheit - 32) * 5 / 9)
 
 
 @pytest.mark.parametrize(

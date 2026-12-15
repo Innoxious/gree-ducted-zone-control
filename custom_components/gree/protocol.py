@@ -36,17 +36,41 @@ from .exceptions import (
 )
 
 
-# Only presets matched to the wall panel. The manual's list is not wire order.
-ROOM_PRESETS = {2: "Lounge", 3: "Dining", 6: "Office"}
+# RmType indexes the English preset list for the zone protocol generation.
+# The Wi-Fi firmware version and InProtocol are independent of these fields.
+ROOM_VERSION_COLUMNS = ("IntProVer", "MainConProVer", "SubConProVer")
+ROOM_NAME_COLUMNS = ("RmType", "RmNum", *ROOM_VERSION_COLUMNS)
+ROOM_PRESETS_V1 = (
+    "Zone", "Host", "Guest", "Bedroom", "Dining", "Baby", "Study",
+    "Coffee", "Hovel", "Playroom", "Kitchen", "Bath", "Hall", "Other",
+)
+ROOM_PRESETS_V2 = (
+    "Zone", "Living", "Lounge", "Dining", "Kitchen", "Family", "Office",
+    "Master Bedroom", "Bedroom", "Nursery", "Guest", "Media", "Gym", "Games",
+    "Other",
+)
 
 
-def room_name(values: Mapping[str, Any]) -> str | None:
-    """Translate a wall-panel preset and its zero-based room number."""
-    preset, number = values.get("RmType"), values.get("RmNum")
-    if type(preset) is not int or type(number) is not int or not 0 <= number < 8:
+def room_name(zone_id: int, values: Mapping[str, Any]) -> str | None:
+    """Suggest a panel label without treating a missing preset as type zero."""
+    preset = values.get("RmType")
+    if type(preset) is not int or preset < 0:
         return None
-    name = ROOM_PRESETS.get(preset)
-    return f"{name}_{number + 1}" if name else None
+    if preset == 0:
+        return f"Zone_{zone_id}"
+
+    # GREE+ treats omitted version fields on older modules as zero.
+    versions = [values.get(key, 0) for key in ROOM_VERSION_COLUMNS]
+    if any(type(v) is int and v >= 2 for v in versions):
+        names = ROOM_PRESETS_V2
+    elif all(type(v) is int and v in (0, 1) for v in versions):
+        names = ROOM_PRESETS_V1
+    else:
+        return None
+    number = values.get("RmNum")
+    if preset >= len(names) or type(number) is not int or not 0 <= number < 8:
+        return None
+    return f"{names[preset]}_{number + 1}"
 
 
 def master_mode(values: Mapping[str, Any]) -> str | None:
@@ -236,10 +260,10 @@ class GreeDuctedClient:
                 for zone_id in rooms:
                     await asyncio.sleep(POLL_GAP_SECONDS)
                     try:
-                        values = await self.async_get_status(zone_id, ["RmType", "RmNum"])
+                        values = await self.async_get_status(zone_id, ROOM_NAME_COLUMNS)
                     except GreeError:
                         continue
-                    rooms[zone_id] = room_name(values)
+                    rooms[zone_id] = room_name(zone_id, values)
         except TimeoutError:
             pass
         return rooms
