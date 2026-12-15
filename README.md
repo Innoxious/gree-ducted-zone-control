@@ -4,8 +4,10 @@ A locally maintained Home Assistant custom integration for Gree ducted heat
 pumps with a zone controller. It communicates directly with the controller over
 encrypted UDP on port 7000 and does not require a Gree cloud account.
 
-Version 3.3.0 adds an in-app setup wizard for controllers and room zones.
-Existing YAML installations can use the wizard to import their settings.
+Version 3.4.0 keeps the existing climate entities and the default 16–21°C room
+limits. You can widen those limits, discover rooms during setup and protect
+rooms that must stay enabled. Changing the master mode does not recall saved
+room temperatures. In Auto the controller manages the targets itself.
 
 ## Hardware compatibility
 
@@ -23,9 +25,10 @@ units and lists these model numbers. [Gree Zone Control System brochure](https:/
 | G-Cloud Wi-Fi controller for Gree+ | `ME31-00/C13` |
 | RF room remote and temperature sensor | `LE60-13/C1` |
 
-The tested system’s Wi-Fi module reported firmware **V1.2.1**. Live tests
-confirmed master power, operating mode, fan speed, zone power, and zone
-setpoints. The model numbers above identify the zoning equipment. Check the
+The tested Wi-Fi module reports **V1.2.1** in `ver`. Its `hid` image name
+`U-W05SAV1.27.bin` identifies the installed firmware as **1.27**. Prior live tests
+confirmed master power, operating mode, fan speed, zone power and whole-degree
+setpoints. The new 3.4.0 controls still need physical verification. The model numbers above identify the zoning equipment. Check the
 rating labels for the separate indoor and outdoor heat pump model numbers.
 Compatibility may vary with the Wi-Fi module and firmware.
 
@@ -41,7 +44,7 @@ Compatibility may vary with the Wi-Fi module and firmware.
   speed changes, including Quiet and Turbo. Enabled rooms retain temperature
   control. Fan controls return automatically when you leave Dry, including
   when you turn the master off to preselect a ventilation speed.
-- Room-zone enablement and target temperatures from 16 to 21 degrees Celsius.
+- Room enablement and half-degree Celsius targets within configurable limits.
 - Optional external Home Assistant temperature sensor for each zone.
 - AES-ECB and AES-GCM implementations. Live validation has covered AES-ECB;
   AES-GCM compatibility with ducted hardware remains unverified.
@@ -169,8 +172,8 @@ uses the timeout and optional encryption key from the first entry it loads.
   retains the last valid reading if an external sensor becomes unavailable.
 - Zone `Auto` enables that zone. Heating or cooling is selected on the master;
   zones do not select independent HVAC modes.
-- The master has no target-temperature control. Zones use a fixed 16–21°C
-  range, and setpoint changes while a zone is off are ignored.
+- The master has no target-temperature control. Enable a room before setting
+  its temperature. In master Auto, choose a manual mode first.
 - Conventional split-system options such as swing, X-Fan, lights, and health
   controls are not implemented. Some legacy helper options remain accepted in
   YAML solely for configuration compatibility.
@@ -223,7 +226,8 @@ larger requests at startup.
 Every control command is sent once. Its status readback is compared with the
 settings explicitly requested: power, operating mode, fan speed, quiet mode, or
 zone target temperature. Unrelated fields can change without causing an error.
-The comparison uses protocol values; a zone target of 20°C is checked as `StTem=4`.
+For example, on a Celsius controller a 20.5°C target corresponds to
+`StTem=4` and `StFahFlg=1`.
 
 If the first readback differs, the integration waits one second and reads status
 again while retaining the controller lock. If the settings still differ, the HA

@@ -11,9 +11,31 @@ uses the base MAC followed by a two-digit decimal zone number, such as `00` or
 `01`. Commands address that extended MAC using `sub`.
 
 Zone 0 represents the master on the tested setup. It controls `Pow`, `Mod`,
-`WdSpd`, and `Quier`. Room zones control `Pow` and `StTem`. A zone setpoint is
-decoded as `StTem + 16` degrees Celsius. Conventional `SetTem` behavior does not
-apply to this controller.
+`WdSpd`, and `Quier`. Room zones use `Pow` for enablement and `StTem` with `StFahFlg` for targets.
+
+## Evidence for 3.4.0
+
+The local module returned `hid` identifying firmware `U-W05SAV1.27.bin` while
+`ver` returned `V1.2.1`. The latter alone cannot identify the installed image.
+This matches the version in [Twintop’s protocol observations](https://github.com/Twintop/ha-gree-zone-controller/blob/91ee9565ed5e870bb12f69f88d181f6b252f2d75/docs/PROTOCOL.md).
+The following behavior comes from that research. The matching image adds
+confidence but does not verify operation on every installation.
+
+- A legacy `subDev` request returns a `subList` containing the master and
+  configured rooms. A room being present or having `Pow=1` does not establish
+  that it must remain enabled. Valve flags are insufficient evidence too.
+- Master `Mod` codes are 1 Cool, 2 Heat, 3 Dry, 4 Fan and 5 Auto. Power is
+  separate. The Home Assistant room mode Auto means enabled. It does not send
+  a master mode command. In master Auto, a room setpoint may read back
+  successfully and still revert 13–20 seconds later.
+- In Celsius the room target is `16 + StTem + 0.5 * StFahFlg`. The 16°C
+  offset stays fixed even if the user changes the lower limit. In Fahrenheit
+  the flag selects between whole Fahrenheit values sharing a Celsius code.
+  Omitting the flag on a write can leave a previous bit set.
+- Changing the master mode over Wi-Fi does not require restoring room targets.
+  This integration keeps no per-mode history and issues no restore writes.
+- Turbo (speed 6) is for Cool and Heat. Dry has additional fan restrictions
+  described below.
 
 ## Fan control in Dry mode
 
@@ -26,7 +48,7 @@ are independent of the master mode.
 
 ## Returned properties
 
-The tested controller returned these 22 columns:
+The tested controller returned these 22 columns in earlier diagnostic polls:
 
 ```text
 Pow Mod StTem WdSpd EnSvSt StFahFlg ColdMod HeatSvStTemMax CoolSvStTemMin
@@ -34,7 +56,7 @@ TemUnit IndoorType OMod LowDeHumi Quier RmType RmNum VavleAllOn
 CSvStTemMinFlg HSvStTemMaxFlg AllErr InProtocol Demand
 ```
 
-Only the power, mode, setpoint, and fan fields are currently exposed as controls.
+Power, mode, temperature, unit and fan fields have documented uses.
 Names suggesting faults, demand, energy saving, or limits are not a complete
 semantic specification. Keep them read-only until behavior and encoding are
 established on hardware.
@@ -59,8 +81,8 @@ the climate entity's measured temperature.
 
 - The ducted fork's last commit is from November 2024:
   https://github.com/dgolovach/HomeAssistant-GreeClimateComponent-Ducted-ZoneControl
-- The original upstream has a stable 4.x implementation and a separate 5.0
-  rewrite. Neither is a replacement for the ducted field mappings:
+- At the time of this review the original upstream had a stable 4.x implementation and a separate 5.0
+  rewrite. Zone support subsequently shipped in [gree-climate 5.0](https://github.com/hass-gree/gree-climate). Original project:
   https://github.com/RobHofmann/HomeAssistant-GreeClimateComponent
 - Automatic re-binding after a learned key becomes stale is worth adapting:
   https://github.com/RobHofmann/HomeAssistant-GreeClimateComponent/pull/442
