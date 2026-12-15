@@ -55,6 +55,8 @@ FAN_MODES = [
     "Turbo",
     "Quiet",
 ]
+FAN_MODES_WITHOUT_TURBO = [mode for mode in FAN_MODES if mode != "Turbo"]
+TURBO_SPEED = FAN_MODES.index("Turbo")
 
 # Each sub-unit needs its own Pow read. Include the room's mode, setpoint
 # and precision together so a separate gateway request is unnecessary.

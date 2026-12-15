@@ -11,6 +11,7 @@ import shutil
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
@@ -95,8 +96,16 @@ async def setup_flow(hass):
 async def check_dry_mode(hass, coordinator):
     """Verify HA state and fan actions across externally reported mode changes."""
     master = "climate.gree_zone_controller"
+
+    async def set_fan(speed):
+        await hass.services.async_call(
+            "climate", "set_fan_mode",
+            {"entity_id": master, "fan_mode": speed}, blocking=True,
+        )
+
     for power, mode, expected in [
-        (1, 3, "dry"), (1, 1, "cool"), (1, 3, "dry"), (0, 3, "off"), (1, 4, "fan_only")
+        (1, 3, "dry"), (1, 1, "cool"), (1, 2, "heat"), (1, 3, "dry"),
+        (0, 3, "off"), (0, 1, "off"), (1, 4, "fan_only"),
     ]:
         coordinator._publish_zone_readback(0, {**MASTER, "Pow": power, "Mod": mode})
         state = hass.states.get(master)
@@ -104,8 +113,30 @@ async def check_dry_mode(hass, coordinator):
         attributes = state.attributes
         fan_supported = attributes["supported_features"] & ClimateEntityFeature.FAN_MODE
         if expected != "dry":
-            assert fan_supported and attributes["fan_modes"] == FAN_MODES
+            turbo_allowed = expected in ("cool", "heat")
+            assert fan_supported and attributes["fan_modes"] == [
+                mode for mode in FAN_MODES if turbo_allowed or mode != "Turbo"
+            ]
             assert attributes["fan_mode"] == "Low"
+            with patch.object(coordinator, "async_set_zone_options") as command:
+                await set_fan("Quiet")
+                command.assert_awaited_once_with(0, {"WdSpd": 1, "Quier": 1})
+                command.reset_mock()
+                if turbo_allowed:
+                    await set_fan("Turbo")
+                    command.assert_awaited_once_with(0, {"WdSpd": 6, "Quier": 0})
+                else:
+                    try:
+                        await set_fan("Turbo")
+                    except HomeAssistantError:
+                        command.assert_not_awaited()
+                    else:
+                        raise AssertionError(f"{expected} accepted Turbo")
+            coordinator._publish_zone_readback(
+                0, {**MASTER, "Pow": power, "Mod": mode, "WdSpd": 6}
+            )
+            reported = hass.states.get(master).attributes.get("fan_mode")
+            assert reported == ("Turbo" if turbo_allowed else None)
             continue
         assert not fan_supported
         assert "fan_modes" not in attributes and "fan_mode" not in attributes
@@ -114,10 +145,7 @@ async def check_dry_mode(hass, coordinator):
         assert room["temperature"] == 20
         for speed in ("Low", "Quiet", "Turbo"):
             try:
-                await hass.services.async_call(
-                    "climate", "set_fan_mode",
-                    {"entity_id": master, "fan_mode": speed}, blocking=True,
-                )
+                await set_fan(speed)
             except HomeAssistantError:
                 continue
             raise AssertionError(f"Dry accepted {speed}")

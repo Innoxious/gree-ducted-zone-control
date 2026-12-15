@@ -27,6 +27,7 @@ from .const import (
     QUERY_REQUEST_TIMEOUT,
     QUERY_TOTAL_TIMEOUT,
     STALE_KEY_FAILURE_POLLS,
+    TURBO_SPEED,
     ZONE_REQUIRED_COLUMNS,
     ZONE_STATUS_COLUMNS,
 )
@@ -41,6 +42,11 @@ from .exceptions import (
 from .protocol import GreeDuctedClient
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def supports_turbo(power: object, mode: object) -> bool:
+    """Turbo requires a powered master in Cool (1) or Heat (2)."""
+    return type(power) is int and power == 1 and type(mode) is int and mode in (1, 2)
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,6 +338,12 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
                 ):
                     self._publish_zone_readback(zone_id, current)
                     raise GreeProtocolError("Fan speed cannot be changed in Dry mode")
+                if changes.get("WdSpd") == TURBO_SPEED and not all(
+                    supports_turbo(state["Pow"], state["Mod"])
+                    for state in (current, merged)
+                ):
+                    self._publish_zone_readback(zone_id, current)
+                    raise GreeProtocolError("Turbo requires active Cool or Heat mode")
 
             command = {field: merged[field] for field in command_fields}
             await self.client.async_set_options(zone_id, command)
