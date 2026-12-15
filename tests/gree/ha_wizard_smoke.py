@@ -39,6 +39,8 @@ class SimulatedController(asyncio.DatagramProtocol):
         self.transport = transport
         self.commands = 0
         self.firmware_reads = 0
+        self.discoveries = 0
+        self.supports_discovery = False
 
     def datagram_received(self, payload, address):
         request = json.loads(payload)
@@ -53,6 +55,14 @@ class SimulatedController(asyncio.DatagramProtocol):
             message = json.loads(decoded)
             if message["t"] == "bind":
                 response = {"t": "bindOk", "r": 200, "key": SESSION_KEY.decode()}
+            elif message["t"] == "subDev":
+                self.discoveries += 1
+                if not self.supports_discovery:
+                    return
+                response = {
+                    "t": "subList",
+                    "list": [{"mac": MAC + suffix} for suffix in ("00", "09", "02", "01")],
+                }
             elif message["t"] == "status":
                 zone = int(message["mac"][-2:])
                 status = MASTER if zone == 0 else ROOM if zone in (1, 2) else {}
@@ -217,13 +227,46 @@ async def check_always_open(hass, entity_id):
         raise AssertionError(f"Always-open room accepted {action}")
 
 
+async def connect_controller(hass, port):
+    flow = await setup_flow(hass)
+    assert flow["step_id"] == "connect", flow
+    return await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"host": TCP_HOST, "advanced": {"port": port}}
+    )
 
 
 async def new_controller(hass, port, controller):
-    flow = await setup_flow(hass)
-    assert flow["step_id"] == "connect", flow
+    # A timeout or an empty selection must leave manual setup available.
+    result = await connect_controller(hass, port)
+    assert result["step_id"] == "rooms", result
+    hass.config_entries.flow.async_abort(result["flow_id"])
+    controller.supports_discovery = True
+    flow = await connect_controller(hass, port)
+    assert flow["step_id"] == "select_rooms", flow
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {})
+    assert result["step_id"] == "rooms", result
+    hass.config_entries.flow.async_abort(flow["flow_id"])
+
+    flow = await connect_controller(hass, port)
+    assert flow["step_id"] == "select_rooms", flow
     result = await hass.config_entries.flow.async_configure(
-        flow["flow_id"], {"host": TCP_HOST, "advanced": {"port": port}}
+        flow["flow_id"], {"zones": ["9", "1"]}
+    )
+    assert result["step_id"] == "name_room" and result["description_placeholders"]["zone_id"] == "1"
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"name": " "}
+    )
+    assert result["errors"] == {"name": "name_required"}, result
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"name": " First room ", "temp_sensor": "sensor.initial", "always_open": True}
+    )
+    assert result["step_id"] == "name_room" and result["description_placeholders"]["zone_id"] == "9"
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"name": "Unresponsive"}
+    )
+    assert result["errors"] == {"base": "invalid_room"}, result
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"name": "Unresponsive", "skip": True}
     )
     assert result["step_id"] == "rooms", result
     result = await hass.config_entries.flow.async_configure(flow["flow_id"], {"next_step_id": "add_room"})
@@ -232,11 +275,6 @@ async def new_controller(hass, port, controller):
         flow["flow_id"], {"zone_id": 9, "name": "Unresponsive"}
     )
     assert result["errors"] == {"base": "invalid_room"}, result
-    result = await hass.config_entries.flow.async_configure(
-        flow["flow_id"], {"zone_id": 1, "name": "First room", "always_open": True}
-    )
-    assert result["step_id"] == "rooms", result
-    await hass.config_entries.flow.async_configure(flow["flow_id"], {"next_step_id": "add_room"})
     result = await hass.config_entries.flow.async_configure(
         flow["flow_id"], {"zone_id": 1, "name": "Duplicate"}
     )
@@ -265,6 +303,8 @@ async def new_controller(hass, port, controller):
 
     subentries = hass.config_entries.subentries
     zone = next(subentry for subentry in entry.subentries.values() if subentry.unique_id == "1")
+    assert zone.data["name"] == "First room" and zone.data["temp_sensor"] == "sensor.initial"
+    assert "skip" not in zone.data
     previous_coordinator = entry.runtime_data
     reconfigure = await subentries.async_init(
         (entry.entry_id, "zone"), context={"source": "reconfigure", "subentry_id": zone.subentry_id}
@@ -377,6 +417,7 @@ async def main():
                 assert not hass.data["gree"].get("coordinators")
                 assert hass.states.get("climate.legacy_room_2") is None
             assert controller.commands == 0
+            assert controller.discoveries == (3 if scenario == "wizard" else 0)
             print(f"Passed Gree setup scenario: {scenario}")
     finally:
         transport.close()

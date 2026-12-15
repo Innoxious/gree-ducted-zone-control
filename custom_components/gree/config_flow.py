@@ -96,6 +96,7 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._controller: dict[str, Any] = {}
         self._client: GreeDuctedClient | None = None
         self._rooms: list[config_entries.ConfigSubentryData] = []
+        self._pending_rooms: list[int] = []
 
     @property
     def _yaml_controllers(self) -> dict[str, list[dict[str, Any]]]:
@@ -161,11 +162,62 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 except GreeError:
                     errors["base"] = "invalid_controller"
                 else:
-                    return await self.async_step_rooms()
+                    return await self.async_step_select_rooms()
 
         return self.async_show_form(
             step_id="connect",
             data_schema=self.add_suggested_values_to_schema(CONTROLLER_SCHEMA, user_input or {}),
+            errors=errors,
+        )
+
+    async def async_step_select_rooms(self, user_input=None):
+        """Offer only room numbers reported by the connected controller."""
+        if user_input is not None:
+            selected = user_input.get("zones", [])
+            self._pending_rooms = [
+                zone for zone in self._pending_rooms if str(zone) in selected
+            ]
+            if self._pending_rooms:
+                return await self.async_step_name_room()
+            return await self.async_step_rooms()
+
+        assert self._client is not None
+        try:
+            self._pending_rooms = await self._client.async_discover_rooms()
+        except GreeError:
+            # Some controllers support status reads but not subDev.
+            return await self.async_step_rooms()
+        if not self._pending_rooms:
+            return await self.async_step_rooms()
+        options = {str(zone): f"Zone {zone}" for zone in self._pending_rooms}
+        return self.async_show_form(
+            step_id="select_rooms",
+            data_schema=vol.Schema({vol.Optional("zones"): cv.multi_select(options)}),
+        )
+
+    async def async_step_name_room(self, user_input=None):
+        """Name each selected room, allowing an unresponsive room to be skipped."""
+        zone_id = self._pending_rooms[0]
+        errors = {}
+        if user_input is not None:
+            data = {**user_input, CONF_ZONE_ID: zone_id}
+            if not data.pop("skip", False):
+                errors = await self._async_add_room(data)
+            if not errors:
+                self._pending_rooms.pop(0)
+                if self._pending_rooms:
+                    return await self.async_step_name_room()
+                return await self.async_step_rooms()
+        return self.async_show_form(
+            step_id="name_room",
+            description_placeholders={"zone_id": str(zone_id)},
+            data_schema=self.add_suggested_values_to_schema(
+                ROOM_FIELDS.extend({
+                    vol.Optional(CONF_ALWAYS_OPEN, default=False): bool,
+                    vol.Optional("skip", default=False): bool,
+                }),
+                user_input or {CONF_NAME: f"Zone {zone_id}"},
+            ),
             errors=errors,
         )
 
@@ -178,27 +230,30 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_add_room(self, user_input=None):
-        """Validate a room without sending any HVAC command."""
+        """Add a room by its wall controller number."""
         errors = {}
         if user_input is not None:
-            errors = _room_error(
-                user_input, {room["data"][CONF_ZONE_ID] for room in self._rooms}
-            )
+            errors = await self._async_add_room(user_input)
             if not errors:
-                assert self._client is not None
-                try:
-                    await self._client.async_validate_zone(user_input[CONF_ZONE_ID], master=False)
-                except GreeError:
-                    errors["base"] = "invalid_room"
-                else:
-                    user_input[CONF_NAME] = user_input[CONF_NAME].strip()
-                    self._rooms.append(_zone_subentry(user_input))
-                    return await self.async_step_rooms()
+                return await self.async_step_rooms()
         return self.async_show_form(
             step_id="add_room",
             data_schema=self.add_suggested_values_to_schema(ROOM_SCHEMA, user_input or {}),
             errors=errors,
         )
+
+    async def _async_add_room(self, data: dict[str, Any]) -> dict[str, str]:
+        """Validate a manual or discovered room without sending any HVAC command."""
+        errors = _room_error(data, {room["data"][CONF_ZONE_ID] for room in self._rooms})
+        if errors:
+            return errors
+        assert self._client is not None
+        try:
+            await self._client.async_validate_zone(data[CONF_ZONE_ID], master=False)
+        except GreeError:
+            return {"base": "invalid_room"}
+        self._rooms.append(_zone_subentry({**data, CONF_NAME: data[CONF_NAME].strip()}))
+        return {}
 
     async def async_step_finish(self, user_input=None):
         """Save the controller only after its setup is complete."""

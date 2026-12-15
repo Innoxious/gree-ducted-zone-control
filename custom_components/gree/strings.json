@@ -50,6 +50,27 @@
           }
         }
       },
+      "select_rooms": {
+        "title": "Choose room zones",
+        "description": "Select the zones you want to set up. You’ll name each one next. Leave all zones unchecked to add rooms manually or set up just the controller.",
+        "data": {
+          "zones": "Zones found on this controller"
+        }
+      },
+      "name_room": {
+        "title": "Set up zone {zone_id}",
+        "description": "Use the room name for zone {zone_id} on your Gree wall controller. You can skip this zone and add it manually later.",
+        "data": {
+          "name": "Room name",
+          "temp_sensor": "Temperature sensor",
+          "skip": "Skip this zone",
+          "always_open": "Always open"
+        },
+        "data_description": {
+          "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature.",
+          "always_open": "Select this if the Gree wall controller marks this room as always open. Home Assistant will block attempts to turn it off and keep temperature control available."
+        }
+      },
       "rooms": {
         "title": "Set up room zones",
         "description": "Added {count} rooms. Add another room or finish setup.",

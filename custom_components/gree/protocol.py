@@ -179,6 +179,39 @@ class GreeDuctedClient:
             raise GreeProtocolError("Discovery did not identify a Gree controller")
         return mac
 
+    async def async_discover_rooms(self) -> list[int]:
+        """Read room IDs from this controller's legacy sub-device list."""
+        await self.async_ensure_bound()
+        reply = await self._async_request(
+            {"cid": self.mac, "i": 0, "mac": self.mac, "t": "subDev"}
+        )
+        devices = reply.get("list")
+        owner = reply.get("mac", self.mac)
+        if (
+            reply.get("t") != "subList"
+            or reply.get("r", 200) != 200
+            or not isinstance(devices, list)
+            or not isinstance(owner, str)
+            or owner.lower() != self.mac
+        ):
+            raise GreeProtocolError("Invalid controller sub-device list")
+
+        rooms: set[int] = set()
+        for device in devices:
+            if not isinstance(device, dict) or device.get("mid", "5001") not in ("5001", 5001):
+                continue
+            mac = device.get("mac")
+            if (
+                not isinstance(mac, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{12}[0-9]{2}", mac)
+                or mac[:-2].lower() != self.mac
+            ):
+                continue
+            zone_id = int(mac[-2:])
+            if zone_id != 0:  # 00 is the master.
+                rooms.add(zone_id)
+        return sorted(rooms)
+
     async def async_validate_zone(self, zone_id: int, *, master: bool) -> None:
         """Check that a controller or room provides the expected status fields."""
         required = MASTER_REQUIRED_COLUMNS if master else ZONE_REQUIRED_COLUMNS
