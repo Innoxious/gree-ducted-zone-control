@@ -344,7 +344,7 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
                 await asyncio.sleep(POLL_GAP_SECONDS)
         raise AssertionError("Unreachable bind retry state")
 
-    async def _async_check_room_target(self) -> None:
+    async def _async_check_room_target(self) -> int | None:
         """Check the actual master mode under the command lock before a setpoint."""
         master = self._master_config()
         # Room-only YAML has no master entity. Read the controller's master
@@ -360,6 +360,10 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             self._publish_zone_readback(master.zone_id, values)
         if mode == "auto":
             raise GreeProtocolError("Master Auto mode controls room temperatures")
+        unit = values.get("TemUnit")
+        if "TemUnit" in values and not is_bit(unit):
+            raise GreeProtocolError("Unknown controller temperature unit")
+        return unit
 
     async def async_set_controller_unit(self, zone_id: int, unit: int) -> None:
         """Change the wall panel unit only on an explicit master request."""
@@ -386,7 +390,7 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             raise GreeProtocolError("Only rooms support target temperatures")
         async with self._request_lock:
             self._check_running()
-            await self._async_check_room_target()
+            master_unit = await self._async_check_room_target()
             current = await self._async_poll_zone_with_retry(config)
             if current["Pow"] != 1:
                 self._publish_zone_readback(zone_id, current)
@@ -397,6 +401,10 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
                 for key in ("StFahFlg", "TemUnit")
             ):
                 raise GreeProtocolError("Incomplete controller temperature status")
+            # The unit is global. During a panel change, two consecutive reads
+            # can describe different encodings. Wait for consistent status.
+            if master_unit is not None and master_unit != current.get("TemUnit", 0):
+                raise GreeProtocolError("Controller and room temperature units disagree")
             command = encode_setpoint(celsius, current)
             represented = decode_setpoint({**current, **command})
             if represented is None or not minimum <= represented <= maximum:

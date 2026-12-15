@@ -76,7 +76,8 @@ def test_setpoint_uses_fresh_unit_and_only_writes_target(
         cached["TemUnit"] = 1 - before["TemUnit"]
     coordinator._publish_zone_readback(1, cached)
     after = {**before, **command, "Demand": 7}
-    coordinator.client.async_get_status = AsyncMock(side_effect=[MASTER, before, after])
+    master = {**MASTER, "TemUnit": before.get("TemUnit", 0)}
+    coordinator.client.async_get_status = AsyncMock(side_effect=[master, before, after])
     asyncio.run(coordinator.async_set_zone_temperature(1, target, minimum=16, maximum=21))
     coordinator.client.async_set_options.assert_awaited_once_with(1, command)
     assert coordinator.zone_snapshot(1).values == after
@@ -224,6 +225,9 @@ def test_master_unit_unavailable_or_ignored(coordinator):
 @pytest.mark.parametrize(
     "master,room,target,reason",
     [
+        ({**MASTER, "TemUnit": 1}, ROOM, 20, "disagree"),
+        (MASTER, {**ROOM, "TemUnit": 1}, 20, "disagree"),
+        ({**MASTER, "TemUnit": 1}, {"Pow": 1, "StTem": 3}, 20, "disagree"),
         ({**MASTER, "Mod": 5}, ROOM, 20.5, "Auto"),
         ({**MASTER, "Mod": 0}, ROOM, 20.5, "Auto"),
         ({**MASTER, "TemUnit": 1}, {**ROOM, "TemUnit": 1}, 21, "limits"),

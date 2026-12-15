@@ -156,7 +156,8 @@ In `climate.yaml`, use the same controller host and base MAC for every zone:
   host: !secret gree_controller_host
   mac: !secret gree_controller_mac
   zone_id: 1
-  target_temp_step: 1
+  # Optional display step override. Omit for automatic precision.
+  target_temp_step: 0.5
   # Optional; remove when you do not have an external temperature sensor.
   temp_sensor: sensor.living_room_temperature
 ```
@@ -177,7 +178,7 @@ Add one entry per configured room zone; only the master uses `master: true`.
 | `timeout` | No | `3` seconds |
 | `min_temp`, `max_temp` | No | Controller-wide Celsius limits, default `16` and `21`. Set on the master or use matching values across rooms. |
 | `always_open` | No | `false`. Set on a protected room to prevent closing it. |
-| `target_temp_step` | No | Room target adjustment step in Celsius |
+| `target_temp_step` | No | Optional display step override. Omit for automatic precision |
 | `temp_sensor` | No | External HA temperature entity |
 | `encryption_version` | No | `1` for ECB, `2` for GCM |
 | `encryption_key` | No | Device-specific 16-byte key; otherwise obtained by binding |
@@ -242,7 +243,8 @@ raw values into climate state, alter availability, write device properties,
 or scan all known names automatically. No property-query-all action is included.
 
 Status reads are split at 20 columns or 512 bytes of serialized inner JSON,
-whichever comes first. Routine polls request five fields per address. Each room still needs its own power reading.
+whichever comes first. Routine polls request five fields per address. Each room
+still needs its own power reading.
 Limits are conservative defaults; the integration never deliberately probes
 larger requests at startup.
 

@@ -353,10 +353,9 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
 
     @property
     def supported_features(self) -> ClimateEntityFeature:
-        if self._always_open:
-            return (ClimateEntityFeature(0) if self.coordinator.master_in_auto
-                    else ClimateEntityFeature.TARGET_TEMPERATURE)
-        features = ClimateEntityFeature.TURN_ON | ClimateEntityFeature.TURN_OFF
+        features = ClimateEntityFeature(0)
+        if not self._always_open:
+            features |= ClimateEntityFeature.TURN_ON | ClimateEntityFeature.TURN_OFF
         if not self._master:
             if not self.coordinator.master_in_auto:
                 features |= ClimateEntityFeature.TARGET_TEMPERATURE
