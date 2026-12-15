@@ -18,6 +18,7 @@ from .const import (
     GCM_IV,
     GENERIC_ECB_KEY,
     GENERIC_GCM_KEY,
+    MASTER_MODES_BY_CODE,
     MASTER_REQUIRED_COLUMNS,
     MAX_PROPERTY_NAME_LENGTH,
     MAX_STATUS_BYTES,
@@ -31,6 +32,16 @@ from .exceptions import (
     GreeResponseAlignmentError,
     GreeTimeoutError,
 )
+
+
+def master_mode(values: Mapping[str, Any]) -> str | None:
+    """Decode master power and mode independently of the UI's mode order."""
+    if values.get("Pow") == 0:
+        return "off"
+    mode = values.get("Mod")
+    if values.get("Pow") == 1 and type(mode) is int:
+        return MASTER_MODES_BY_CODE.get(mode)
+    return None
 
 
 class _OneShotDatagramProtocol(asyncio.DatagramProtocol):

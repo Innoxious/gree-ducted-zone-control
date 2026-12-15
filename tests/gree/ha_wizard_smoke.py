@@ -93,6 +93,45 @@ async def setup_flow(hass):
     )
 
 
+async def check_auto_mode(hass, coordinator):
+    """Master Auto owns room targets, while room Auto only enables the room."""
+    master = "climate.gree_zone_controller"
+    room = "climate.first_room"
+    target = ClimateEntityFeature.TARGET_TEMPERATURE
+    for code in (5, 0):
+        coordinator._publish_zone_readback(0, {**MASTER, "Mod": code})
+        assert hass.states.is_state(master, "auto")
+        assert hass.states.is_state(room, "auto")
+        attributes = hass.states.get(room).attributes
+        assert not attributes["supported_features"] & target
+        assert attributes.get("temperature") is None
+
+        coordinator._publish_zone_readback(0, {**MASTER, "Pow": 0, "Mod": code})
+        assert hass.states.is_state(master, "off")
+        assert hass.states.is_state(room, "auto")
+        attributes = hass.states.get(room).attributes
+        assert attributes["supported_features"] & target
+        assert attributes["temperature"] == 20
+
+    coordinator._publish_zone_readback(0, {**MASTER, "Mod": 5})
+    coordinator._publish_zone_readback(1, {**ROOM, "Pow": 0})
+    assert hass.states.is_state(room, "off")
+    with patch.object(coordinator, "async_set_zone_options") as command:
+        for entity, zone, mode, changes in [
+            (room, 1, "auto", {"Pow": 1}),
+            (master, 0, "auto", {"Pow": 1, "Mod": 5}),
+            (master, 0, "off", {"Pow": 0}),
+        ]:
+            await hass.services.async_call(
+                "climate", "set_hvac_mode",
+                {"entity_id": entity, "hvac_mode": mode}, blocking=True,
+            )
+            command.assert_awaited_once_with(zone, changes)
+            command.reset_mock()
+    coordinator._publish_zone_readback(1, ROOM)
+    coordinator._publish_zone_readback(0, MASTER)
+
+
 async def check_dry_mode(hass, coordinator):
     """Verify HA state and fan actions across externally reported mode changes."""
     master = "climate.gree_zone_controller"
@@ -185,6 +224,7 @@ async def new_controller(hass, port):
     assert entry.unique_id == MAC and len(entry.subentries) == 2
     assert hass.services.has_service("gree", "get_prop_values")
 
+    await check_auto_mode(hass, entry.runtime_data)
     await check_dry_mode(hass, entry.runtime_data)
 
     subentries = hass.config_entries.subentries

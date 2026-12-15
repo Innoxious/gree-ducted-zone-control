@@ -55,6 +55,7 @@ from .const import (
     DOMAIN,
     FAN_MODES,
     FAN_MODES_WITHOUT_TURBO,
+    MASTER_MODE_CODES,
     MAX_TEMP,
     MIN_TEMP,
     TURBO_SPEED,
@@ -62,6 +63,7 @@ from .const import (
 from .configuration import controller_mac, make_client, zone_config
 from .coordinator import GreeDuctedCoordinator, ZoneSnapshot, supports_turbo
 from .exceptions import GreeError
+from .protocol import master_mode
 
 _LOGGER = logging.getLogger(__name__)
 _HAS_NATIVE_TEMPERATURE = hasattr(ClimateEntity, "native_temperature_unit")
@@ -246,7 +248,7 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
     @property
     def native_target_temperature(self) -> float | None:
         """Return the decoded zone setpoint."""
-        if self._master:
+        if self._master or self.coordinator.master_in_auto:
             return None
         value = self._value("StTem")
         return float(value) + MIN_TEMP if value is not None else None
@@ -266,14 +268,11 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
     @property
     def hvac_mode(self) -> HVACMode:
         """Return the current master or zone mode."""
-        if self._value("Pow") == 0:
-            return HVACMode.OFF
         if not self._master:
-            return HVACMode.AUTO
-        mode = self._value("Mod")
-        if isinstance(mode, int) and 0 <= mode < len(self._attr_hvac_modes):
-            return self._attr_hvac_modes[mode]
-        return HVACMode.OFF
+            return HVACMode.OFF if self._value("Pow") == 0 else HVACMode.AUTO
+        snapshot = self._snapshot()
+        mode = master_mode(snapshot.values) if snapshot is not None else None
+        return HVACMode(mode) if mode is not None else HVACMode.OFF
 
     @property
     def fan_modes(self) -> list[str] | None:
@@ -303,7 +302,9 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
     def supported_features(self) -> ClimateEntityFeature:
         features = ClimateEntityFeature.TURN_ON | ClimateEntityFeature.TURN_OFF
         if not self._master:
-            return features | ClimateEntityFeature.TARGET_TEMPERATURE
+            if not self.coordinator.master_in_auto:
+                features |= ClimateEntityFeature.TARGET_TEMPERATURE
+            return features
         if self.fan_modes is not None:
             features |= ClimateEntityFeature.FAN_MODE
         return features
@@ -351,9 +352,7 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
             await self._async_command({"Pow": 0})
             return
         if self._master:
-            await self._async_command(
-                {"Pow": 1, "Mod": self._attr_hvac_modes.index(hvac_mode)}
-            )
+            await self._async_command({"Pow": 1, "Mod": MASTER_MODE_CODES[hvac_mode]})
         else:
             await self._async_command({"Pow": 1})
 

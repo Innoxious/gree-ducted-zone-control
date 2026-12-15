@@ -38,7 +38,7 @@ def record_publications(coordinator):
     ("zone", "changes", "readback"),
     [
         (0, {"WdSpd": 1}, {**BASELINE, "WdSpd": 1, "Demand": 7}),
-        (0, {"Mod": 0, "Quier": 0}, {**BASELINE, "Mod": 0}),
+        (0, {"Mod": 5, "Quier": 0}, {**BASELINE, "Mod": 5}),
         (1, {"StTem": 0}, {**BASELINE, "StTem": 0}),
         # Power-off can alter operating fields; only explicit requests matter.
         (0, {"Pow": 0}, {**BASELINE, "Pow": 0, "Mod": 1, "WdSpd": 0}),
@@ -51,7 +51,10 @@ def test_immediate_match_publishes_actual_state_without_delay(
     module, _, _ = runtime_modules
     coordinator = make_coordinator(module)
     publications = record_publications(coordinator)
-    coordinator.client.async_get_status = AsyncMock(side_effect=[BASELINE, readback])
+    master_check = [BASELINE] if "StTem" in changes else []
+    coordinator.client.async_get_status = AsyncMock(
+        side_effect=[*master_check, BASELINE, readback]
+    )
     sleep = AsyncMock()
     monkeypatch.setattr(module.asyncio, "sleep", sleep)
 
@@ -61,8 +64,8 @@ def test_immediate_match_publishes_actual_state_without_delay(
     command_fields = ("Pow", "Mod", "WdSpd", "Quier") if zone == 0 else ("Pow", "StTem")
     expected = {field: changes.get(field, BASELINE[field]) for field in command_fields}
     coordinator.client.async_set_options.assert_awaited_once_with(zone, expected)
-    assert coordinator.client.async_get_status.await_count == 2
-    assert len(publications) == 1
+    assert coordinator.client.async_get_status.await_count == 2 + len(master_check)
+    assert len(publications) == 1 + len(master_check)
     assert coordinator.zone_snapshot(zone).values == readback
     assert coordinator.zone_snapshot(zone).last_success is not None
 
@@ -96,8 +99,9 @@ def test_persistent_mismatch_raises_and_preserves_controller_state(
     coordinator = make_coordinator(module)
     publications = record_publications(coordinator)
     final = {**BASELINE, "Demand": 8}
+    master_check = [BASELINE] if "StTem" in changes else []
     coordinator.client.async_get_status = AsyncMock(
-        side_effect=[BASELINE, BASELINE, final]
+        side_effect=[*master_check, BASELINE, BASELINE, final]
     )
     sleep = AsyncMock()
     monkeypatch.setattr(module.asyncio, "sleep", sleep)
@@ -110,7 +114,7 @@ def test_persistent_mismatch_raises_and_preserves_controller_state(
     assert expected_label in str(caught.value)
     assert "001122334455" not in str(caught.value)
     sleep.assert_awaited_once_with(module.COMMAND_VERIFY_DELAY_SECONDS)
-    assert [data[zone].values for data in publications] == [BASELINE, final]
+    assert [data[zone].values for data in publications if zone in data] == [BASELINE, final]
     assert coordinator.zone_snapshot(zone).values == final
     assert coordinator.zone_available(zone)
     assert coordinator.client.async_set_options.await_count == 1
@@ -309,7 +313,7 @@ def test_dry_allows_room_setpoint_power_and_off_preselection(runtime_modules):
     dry = {**BASELINE, "Mod": 3}
     off = {**dry, "Pow": 0}
     coordinator.client.async_get_status = AsyncMock(side_effect=[
-        BASELINE, dry, BASELINE, {**BASELINE, "StTem": 5}, dry, off,
+        BASELINE, dry, dry, BASELINE, {**BASELINE, "StTem": 5}, dry, off,
         off, {**off, "WdSpd": 1},
     ])
 

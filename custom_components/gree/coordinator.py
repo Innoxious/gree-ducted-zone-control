@@ -16,7 +16,8 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     COMMAND_VERIFY_DELAY_SECONDS,
-    HVAC_MODES,
+    DEFAULT_MAX_ONLINE_ATTEMPTS,
+    MASTER_MODE_CODES,
     MASTER_REQUIRED_COLUMNS,
     MASTER_STATUS_COLUMNS,
     MAX_QUERY_FAILURES,
@@ -39,7 +40,7 @@ from .exceptions import (
     GreeProtocolError,
     GreeTimeoutError,
 )
-from .protocol import GreeDuctedClient
+from .protocol import GreeDuctedClient, master_mode
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -164,6 +165,17 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
     def zone_snapshot(self, zone_id: int) -> ZoneSnapshot | None:
         """Return the latest snapshot for a zone."""
         return self.data.get(zone_id)
+
+    def _master_config(self) -> ZoneConfig | None:
+        """Find the master, including nonzero master IDs in YAML."""
+        return next((zone for zone in self._zones.values() if zone.master), None)
+
+    @property
+    def master_in_auto(self) -> bool:
+        """Use the latest published master state for room controls."""
+        master = self._master_config()
+        snapshot = self.zone_snapshot(master.zone_id) if master else None
+        return snapshot is not None and master_mode(snapshot.values) == "auto"
 
     def zone_available(self, zone_id: int) -> bool:
         """Return availability using validated data and per-zone failures."""
@@ -314,6 +326,23 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
                 await asyncio.sleep(POLL_GAP_SECONDS)
         raise AssertionError("Unreachable bind retry state")
 
+    async def _async_check_room_target(self) -> None:
+        """Check the actual master mode under the command lock before a setpoint."""
+        master = self._master_config()
+        # Room-only YAML has no master entity. Read the controller's master
+        # address without adding a zone to polling or publishing a phantom entity.
+        if master is None and 0 in self._zones:
+            raise GreeProtocolError("Cannot identify the master for this room")
+        config = master or ZoneConfig(0, True, DEFAULT_MAX_ONLINE_ATTEMPTS)
+        values = await self._async_poll_zone_with_retry(config)
+        mode = master_mode(values)
+        if mode is None:
+            raise GreeProtocolError("Cannot determine the master operating mode")
+        if master is not None:
+            self._publish_zone_readback(master.zone_id, values)
+        if mode == "auto":
+            raise GreeProtocolError("Master Auto mode controls room temperatures")
+
     async def async_set_zone_options(
         self, zone_id: int, changes: dict[str, int | float]
     ) -> None:
@@ -324,7 +353,12 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
         )
         if not changes or not changes.keys() <= set(command_fields):
             raise GreeProtocolError("Command must specify supported zone settings")
+        if "Mod" in changes and changes["Mod"] not in MASTER_MODE_CODES.values():
+            raise GreeProtocolError("Unsupported master operating mode")
         async with self._request_lock:
+            # Room power commands carry the current StTem but do not change it.
+            if "StTem" in changes:
+                await self._async_check_room_target()
             current = await self._async_poll_zone_with_retry(config)
             merged = dict(current)
             merged.update(changes)
@@ -333,7 +367,7 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             # Full master packets carry fan fields even for power-only commands.
             if config.master and changes.keys() & {"WdSpd", "Quier"}:
                 if any(
-                    state["Pow"] and state["Mod"] == HVAC_MODES.index("dry")
+                    state["Pow"] and state["Mod"] == MASTER_MODE_CODES["dry"]
                     for state in (current, merged)
                 ):
                     self._publish_zone_readback(zone_id, current)

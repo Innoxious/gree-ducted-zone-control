@@ -43,8 +43,10 @@ MAX_QUERY_FAILURES = 5
 MIN_TEMP = 16
 MAX_TEMP = 21
 
-HVAC_MODES = ["auto", "cool", "heat", "dry", "fan_only", "off"]
-SLAVE_HVAC_MODES = ["off", "auto"]
+# Off is a power change. The controller retains Mod while powered down.
+MASTER_MODE_CODES = {"auto": 5, "cool": 1, "heat": 2, "dry": 3, "fan_only": 4}
+MASTER_MODES_BY_CODE = {code: name for name, code in MASTER_MODE_CODES.items()}
+MASTER_MODES_BY_CODE[0] = "auto"  # Legacy readback only.
 FAN_MODES = [
     "Auto",
     "Low",
