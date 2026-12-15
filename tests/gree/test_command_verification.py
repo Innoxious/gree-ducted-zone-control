@@ -61,7 +61,7 @@ def test_immediate_match_publishes_actual_state_without_delay(
     asyncio.run(coordinator.async_set_zone_options(zone, changes))
 
     sleep.assert_not_awaited()
-    command_fields = ("Pow", "Mod", "WdSpd", "Quier") if zone == 0 else ("Pow", "StTem")
+    command_fields = ("Pow", "Mod", "WdSpd", "Quier") if zone == 0 else changes
     expected = {field: changes.get(field, BASELINE[field]) for field in command_fields}
     coordinator.client.async_set_options.assert_awaited_once_with(zone, expected)
     assert coordinator.client.async_get_status.await_count == 2 + len(master_check)

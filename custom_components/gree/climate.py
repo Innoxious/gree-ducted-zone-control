@@ -64,13 +64,13 @@ from .const import (
     FAN_MODES_WITHOUT_TURBO,
     MASTER_MODE_CODES,
     TURBO_SPEED,
-    SETPOINT_OFFSET_C,
 )
 from .configuration import controller_mac, make_client, zone_config
 from .coordinator import GreeDuctedCoordinator, ZoneSnapshot, supports_turbo
-from .exceptions import GreeError
 from .protocol import master_mode
 from .limits import target_limit, target_limits
+from .exceptions import GreeCommunicationError, GreeError
+from .temperature import decode_setpoint, is_bit
 
 _LOGGER = logging.getLogger(__name__)
 _HAS_NATIVE_TEMPERATURE = hasattr(ClimateEntity, "native_temperature_unit")
@@ -104,9 +104,7 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Optional(CONF_MIN_TEMP): target_limit,
         vol.Optional(CONF_MAX_TEMP): target_limit,
         vol.Optional(CONF_TIMEOUT, default=DEFAULT_TIMEOUT): vol.Coerce(float),
-        vol.Optional(
-            CONF_TARGET_TEMP_STEP, default=DEFAULT_TARGET_TEMP_STEP
-        ): vol.Coerce(float),
+        vol.Optional(CONF_TARGET_TEMP_STEP): vol.Coerce(float),
         vol.Optional(CONF_TEMP_SENSOR): cv.entity_id,
         vol.Optional(CONF_ENCRYPTION_KEY): cv.string,
         vol.Optional(CONF_UID, default=0): vol.Coerce(int),
@@ -207,7 +205,7 @@ def _zone_entity(
         master=config.get(CONF_MASTER, False),
         min_temp=limits[CONF_MIN_TEMP],
         max_temp=limits[CONF_MAX_TEMP],
-        target_temperature_step=config.get(CONF_TARGET_TEMP_STEP, DEFAULT_TARGET_TEMP_STEP),
+        target_temperature_step=config.get(CONF_TARGET_TEMP_STEP),
         temp_sensor_entity_id=config.get(CONF_TEMP_SENSOR),
         disable_available_check=config.get(CONF_DISABLE_AVAILABLE_CHECK, False),
     )
@@ -230,7 +228,7 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         mac: str,
         zone_id: int,
         master: bool,
-        target_temperature_step: float,
+        target_temperature_step: float | None,
         temp_sensor_entity_id: str | None,
         disable_available_check: bool,
         min_temp: float = DEFAULT_MIN_TEMP,
@@ -244,7 +242,7 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         self._always_open = coordinator.zone_always_open(zone_id)
         self._attr_min_temp = DEFAULT_MIN_TEMP if master else min_temp
         self._attr_max_temp = DEFAULT_MAX_TEMP if master else max_temp
-        self._attr_target_temperature_step = target_temperature_step
+        self._configured_step = target_temperature_step
         self._temp_sensor_entity_id = temp_sensor_entity_id
         self._disable_available_check = disable_available_check
         self._external_temperature: float | None = None
@@ -293,12 +291,32 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         """Return the decoded zone setpoint."""
         if self._master or self.coordinator.master_in_auto:
             return None
-        value = self._value("StTem")
-        return float(value) + SETPOINT_OFFSET_C if value is not None else None
+        snapshot = self._snapshot()
+        return decode_setpoint(snapshot.values) if snapshot else None
 
     if not _HAS_NATIVE_TEMPERATURE:
         current_temperature = native_current_temperature
         target_temperature = native_target_temperature
+
+    @property
+    def target_temperature_step(self) -> float:
+        """HA displays the step directly in the user's selected units."""
+        if self._configured_step is not None:
+            return self._configured_step
+        if (
+            is_bit(self._value("StFahFlg"))
+            and self.hass.config.units.temperature_unit == UnitOfTemperature.CELSIUS
+        ):
+            return 0.5
+        return DEFAULT_TARGET_TEMP_STEP
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        """Report the panel unit independently of HA's display preference."""
+        unit = self._value("TemUnit")
+        if self._master and is_bit(unit):
+            return {"controller_temperature_unit": "Fahrenheit" if unit else "Celsius"}
+        return None
 
     @property
     def hvac_mode(self) -> HVACMode:
@@ -383,10 +401,16 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
             raise HomeAssistantError(
                 f"Temperature must be between {self.min_temp:g} and {self.max_temp:g}°C"
             )
-        encoded = round(temperature - SETPOINT_OFFSET_C)
-        if not self.min_temp <= encoded + SETPOINT_OFFSET_C <= self.max_temp:
-            raise HomeAssistantError("Rounded target would exceed the room limits")
-        await self._async_command({"StTem": encoded})
+        try:
+            await self.coordinator.async_set_zone_temperature(
+                self._zone_id, temperature, minimum=self.min_temp, maximum=self.max_temp
+            )
+        except GreeCommunicationError:
+            raise HomeAssistantError("Unable to reach the Gree controller") from None
+        except GreeError as err:
+            raise HomeAssistantError(
+                f"Unable to update Gree zone {self._zone_id}: {err}"
+            ) from err
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode not in self._attr_hvac_modes:

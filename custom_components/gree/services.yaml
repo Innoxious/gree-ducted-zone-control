@@ -11,3 +11,18 @@ get_prop_values:
       example: [Pow, AllErr, Demand]
       selector:
         object:
+set_controller_temperature_unit:
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          integration: gree
+          domain: climate
+    unit:
+      required: true
+      selector:
+        select:
+          options:
+            - Celsius
+            - Fahrenheit

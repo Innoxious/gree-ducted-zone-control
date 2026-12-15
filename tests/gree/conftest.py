@@ -53,7 +53,10 @@ def runtime_modules(monkeypatch):
         "homeassistant.helpers.config_validation": {
             "entity_id": vol.Match(r"^[a-z_]+\.[a-z0-9_]+$")
         },
-        "homeassistant.exceptions": {"ServiceValidationError": ServiceValidationError},
+        "homeassistant.exceptions": {
+            "HomeAssistantError": RuntimeError,
+            "ServiceValidationError": ServiceValidationError,
+        },
         "homeassistant.util": {},
         "homeassistant.util.dt": {"utcnow": lambda: datetime.now(timezone.utc)},
     }

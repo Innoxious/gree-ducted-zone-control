@@ -27,7 +27,7 @@ from custom_components.gree.const import FAN_MODES, GENERIC_ECB_KEY
 MAC = "001122334455"
 SESSION_KEY = b"test fixture key"
 MASTER = {"Pow": 1, "Mod": 4, "WdSpd": 1, "Quier": 0}
-ROOM = {"Pow": 1, "StTem": 4}
+ROOM = {"Pow": 1, "StTem": 4, "StFahFlg": 0, "TemUnit": 0}
 SOURCE = Path("/src/custom_components/gree")
 TCP_HOST = "127.0.0.1"
 
@@ -227,6 +227,27 @@ async def check_always_open(hass, entity_id):
         raise AssertionError(f"Always-open room accepted {action}")
 
 
+async def check_room_precision(hass, coordinator):
+    """Exercise a protected room through HA with a simulated write and UDP readback."""
+    room = "climate.first_room"
+    assert hass.states.get(room).attributes["target_temp_step"] == 0.5
+
+    async def apply_target(zone_id, fields):
+        assert zone_id == 1
+        ROOM.update(fields)
+
+    with patch.dict(ROOM), patch.object(
+        coordinator.client, "async_set_options", side_effect=apply_target
+    ) as write:
+        await hass.services.async_call(
+            "climate", "set_temperature",
+            {"entity_id": room, "temperature": 20.5}, blocking=True,
+        )
+        write.assert_awaited_once_with(1, {"StTem": 4, "StFahFlg": 1})
+        assert hass.states.get(room).attributes["temperature"] == 20.5
+    coordinator._publish_zone_readback(1, dict(ROOM))
+
+
 async def check_room_limits(hass, entry):
     """Edit one controller, retaining the actual setpoint outside the new range."""
     rooms = ("climate.first_room", "climate.second_room")
@@ -256,7 +277,7 @@ async def check_room_limits(hass, entry):
         assert attrs["temperature"] == 20
 
     entity = hass.data[DATA_COMPONENT].get_entity(rooms[0])
-    with patch.object(entry.runtime_data, "async_set_zone_options") as send:
+    with patch.object(entry.runtime_data, "async_set_zone_temperature") as send:
         for value in (20, 30.5):
             try:
                 await entity.async_set_temperature(temperature=value)
@@ -266,7 +287,7 @@ async def check_room_limits(hass, entry):
         send.assert_not_awaited()
         await entity.async_set_temperature(temperature=30)
         send.assert_awaited_once()
-        assert send.await_args.args[1]["StTem"] == 14
+        send.assert_awaited_once_with(1, 30, minimum=20.5, maximum=30)
 
 
 async def connect_controller(hass, port):
@@ -342,6 +363,7 @@ async def new_controller(hass, port, controller):
     await check_dry_mode(hass, entry.runtime_data)
     await check_always_open(hass, "climate.first_room")
     assert "off" in hass.states.get("climate.second_room").attributes["hvac_modes"]
+    await check_room_precision(hass, entry.runtime_data)
     await check_room_limits(hass, entry)
 
     subentries = hass.config_entries.subentries

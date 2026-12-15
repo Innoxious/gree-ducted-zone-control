@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -41,8 +42,7 @@ from .exceptions import (
     GreeTimeoutError,
 )
 from .protocol import GreeDuctedClient, master_mode, wifi_firmware_version
-
-
+from .temperature import decode_setpoint, encode_setpoint, is_bit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -361,16 +361,67 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
         if mode == "auto":
             raise GreeProtocolError("Master Auto mode controls room temperatures")
 
+    async def async_set_controller_unit(self, zone_id: int, unit: int) -> None:
+        """Change the wall panel unit only on an explicit master request."""
+        config = self._zones[zone_id]
+        if not config.master or zone_id != 0 or not is_bit(unit):
+            raise GreeProtocolError("Select the Gree master and a valid temperature unit")
+        async with self._request_lock:
+            self._check_running()
+            current = await self._async_poll_zone_with_retry(config)
+            if not is_bit(current.get("TemUnit")):
+                raise GreeProtocolError("Controller did not report its temperature unit")
+            command = {"TemUnit": unit}
+            await self._async_write_verified(config, command, command)
+        # The panel keeps each room's raw pair. Read the new interpretation
+        # without rewriting any targets or modifying cached status by hand.
+        await self.async_request_refresh()
+
+    async def async_set_zone_temperature(
+        self, zone_id: int, celsius: float, *, minimum: float, maximum: float
+    ) -> None:
+        """Resolve the unit under the same lock as the setpoint write."""
+        config = self._zones[zone_id]
+        if config.master:
+            raise GreeProtocolError("Only rooms support target temperatures")
+        async with self._request_lock:
+            self._check_running()
+            await self._async_check_room_target()
+            current = await self._async_poll_zone_with_retry(config)
+            if current["Pow"] != 1:
+                self._publish_zone_readback(zone_id, current)
+                return
+            previous = self.zone_snapshot(zone_id)
+            if previous and any(
+                key in previous.values and key not in current
+                for key in ("StFahFlg", "TemUnit")
+            ):
+                raise GreeProtocolError("Incomplete controller temperature status")
+            command = encode_setpoint(celsius, current)
+            represented = decode_setpoint({**current, **command})
+            if represented is None or not minimum <= represented <= maximum:
+                raise GreeProtocolError("Rounded target would exceed the room limits")
+            expected = dict(command)
+            if "TemUnit" in current:
+                expected["TemUnit"] = current["TemUnit"]
+            await self._async_write_verified(config, command, expected)
+
     async def async_set_zone_options(
         self, zone_id: int, changes: dict[str, int | float]
     ) -> None:
-        """Write once, then verify requested fields against actual readback."""
+        """Apply raw options without replaying a room setpoint on power changes."""
         config = self._zones[zone_id]
         command_fields = (
-            ("Pow", "Mod", "WdSpd", "Quier") if config.master else ("Pow", "StTem")
+            ("Pow", "Mod", "WdSpd", "Quier")
+            if config.master
+            else ("Pow", "StTem", "StFahFlg")
         )
         if not changes or not changes.keys() <= set(command_fields):
             raise GreeProtocolError("Command must specify supported zone settings")
+        if "StFahFlg" in changes and (
+            "StTem" not in changes or not is_bit(changes["StFahFlg"])
+        ):
+            raise GreeProtocolError("Invalid room setpoint pair")
         if "Mod" in changes and changes["Mod"] not in MASTER_MODE_CODES.values():
             raise GreeProtocolError("Unsupported master operating mode")
         always_open = self.zone_always_open(zone_id)
@@ -378,21 +429,27 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             raise GreeProtocolError("Cannot turn off an always-open room")
         async with self._request_lock:
             self._check_running()
-            # Room power commands carry the current StTem but do not change it.
             if "StTem" in changes:
                 await self._async_check_room_target()
             current = await self._async_poll_zone_with_retry(config)
+            if not config.master:
+                if always_open and changes.get("Pow", current["Pow"]) != 1:
+                    self._publish_zone_readback(zone_id, current)
+                    raise GreeProtocolError("Always-open room did not report power on")
+                if "StTem" in changes and (
+                    ("StFahFlg" in current) != ("StFahFlg" in changes)
+                    or (current.get("TemUnit") == 1 and "StFahFlg" not in changes)
+                ):
+                    raise GreeProtocolError("Incomplete or unsupported room setpoint pair")
+                await self._async_write_verified(config, changes, changes)
+                return
+
             merged = dict(current)
             merged.update(changes)
 
-            # Even a temperature-only command carries the latest room power.
-            if always_open and merged["Pow"] != 1:
-                self._publish_zone_readback(zone_id, current)
-                raise GreeProtocolError("Always-open room did not report power on")
-
             # Recheck under the lock in case the wall controller changed mode.
             # Full master packets carry fan fields even for power-only commands.
-            if config.master and changes.keys() & {"WdSpd", "Quier"}:
+            if changes.keys() & {"WdSpd", "Quier"}:
                 if any(
                     state["Pow"] and state["Mod"] == MASTER_MODE_CODES["dry"]
                     for state in (current, merged)
@@ -407,42 +464,50 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
                     raise GreeProtocolError("Turbo requires active Cool or Heat mode")
 
             command = {field: merged[field] for field in command_fields}
-            self._check_running()  # Room settings may have changed during the read.
-            await self.client.async_set_options(zone_id, command)
+            await self._async_write_verified(config, command, changes)
+
+    async def _async_write_verified(
+        self,
+        config: ZoneConfig,
+        command: Mapping[str, int | float],
+        expected: Mapping[str, int | float],
+    ) -> None:
+        """Send once under the request lock, publishing each actual readback."""
+        zone_id = config.zone_id
+        self._check_running()
+        await self.client.async_set_options(zone_id, command)
+        for attempt in range(2):
+            if attempt:
+                # Some firmware acknowledges a setting before status catches up.
+                await asyncio.sleep(COMMAND_VERIFY_DELAY_SECONDS)
             readback = await self._async_poll_zone_with_retry(config)
             self._publish_zone_readback(zone_id, readback)
-
             mismatched = [
                 field
-                for field, expected in changes.items()
-                if readback.get(field) != expected
+                for field, value in expected.items()
+                if readback.get(field) != value
+                or (
+                    field in ("StTem", "StFahFlg", "TemUnit")
+                    and type(readback.get(field)) is not int
+                )
             ]
             if not mismatched:
                 return
 
-            # Some firmware acknowledges a setting before status catches up.
-            # Keep the lock across the grace period and never repeat the write.
-            await asyncio.sleep(COMMAND_VERIFY_DELAY_SECONDS)
-            readback = await self._async_poll_zone_with_retry(config)
-            self._publish_zone_readback(zone_id, readback)
-            mismatched = [
-                field
-                for field, expected in changes.items()
-                if readback.get(field) != expected
-            ]
-            if mismatched:
-                labels = {
-                    "Pow": "power",
-                    "Mod": "operating mode",
-                    "WdSpd": "fan speed",
-                    "Quier": "quiet mode",
-                    "StTem": "target temperature",
-                }
-                settings = ", ".join(labels[field] for field in mismatched)
-                raise GreeCommandVerificationError(
-                    f"Controller did not apply the requested {settings} for zone {zone_id}; "
-                    "the displayed state reflects the controller's actual settings"
-                )
+        labels = {
+            "Pow": "power",
+            "Mod": "operating mode",
+            "WdSpd": "fan speed",
+            "Quier": "quiet mode",
+            "StTem": "target temperature",
+            "StFahFlg": "target temperature",
+            "TemUnit": "controller temperature unit",
+        }
+        settings = ", ".join(dict.fromkeys(labels[field] for field in mismatched))
+        raise GreeCommandVerificationError(
+            f"Controller did not apply the requested {settings} for zone {zone_id}; "
+            "the displayed state reflects the controller's actual settings"
+        )
 
     def _publish_zone_readback(self, zone_id: int, values: dict[str, Any]) -> None:
         """Publish validated actual state even when a command did not take effect."""

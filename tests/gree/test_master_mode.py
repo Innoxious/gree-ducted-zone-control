@@ -120,7 +120,7 @@ def test_fresh_master_allows_target_despite_cached_auto(runtime_modules, power, 
 
     reads = coordinator.client.async_get_status.await_args_list
     assert [request.args[0] for request in reads] == [0, 1, 1]
-    coordinator.client.async_set_options.assert_awaited_once_with(1, changed)
+    coordinator.client.async_set_options.assert_awaited_once_with(1, {"StTem": 0})
     assert not coordinator.master_in_auto
     assert coordinator.zone_snapshot(0).values == master
     assert coordinator.zone_snapshot(1).values == changed
@@ -138,7 +138,7 @@ def test_auto_allows_room_power_without_restoring_targets(runtime_modules, power
 
     asyncio.run(coordinator.async_set_zone_options(1, {"Pow": power}))
 
-    coordinator.client.async_set_options.assert_awaited_once_with(1, changed)
+    coordinator.client.async_set_options.assert_awaited_once_with(1, {"Pow": power})
     assert coordinator.master_in_auto
 
 

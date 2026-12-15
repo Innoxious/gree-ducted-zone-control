@@ -58,7 +58,7 @@ def test_protected_room_setpoint_uses_single_verified_write(
 
     asyncio.run(coordinator.async_set_zone_options(2, {"StTem": 3}))
 
-    coordinator.client.async_set_options.assert_awaited_once_with(2, settled)
+    coordinator.client.async_set_options.assert_awaited_once_with(2, {"StTem": 3})
     assert coordinator.zone_snapshot(2).values == settled
 
 

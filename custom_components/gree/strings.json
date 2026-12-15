@@ -1,5 +1,19 @@
 {
   "services": {
+    "set_controller_temperature_unit": {
+      "name": "Set controller temperature unit",
+      "description": "Change the wall panel unit for all rooms. The controller keeps the stored setpoint codes, so room targets may shift slightly. Home Assistant keeps its own display unit.",
+      "fields": {
+        "entity_id": {
+          "name": "Master climate entity",
+          "description": "Select the master controller on zone 0."
+        },
+        "unit": {
+          "name": "Controller unit",
+          "description": "Choose Celsius or Fahrenheit for the controller and wall panel."
+        }
+      }
+    },
     "get_prop_values": {
       "name": "Read ducted controller properties",
       "description": "Read up to 32 selected raw properties from one configured zone without changing the heat pump. A missing value does not establish hardware support.",
