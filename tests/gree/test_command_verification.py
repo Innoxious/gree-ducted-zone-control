@@ -276,3 +276,51 @@ def test_cancelled_verification_releases_lock_without_replaying_write(
 
     asyncio.run(run())
     assert coordinator.client.async_set_options.await_count == 1
+
+
+@pytest.mark.parametrize(
+    ("power", "mode", "changes"),
+    [
+        (1, 3, {"WdSpd": 1}),
+        (1, 3, {"Quier": 1}),
+        (1, 3, {"WdSpd": 6, "Quier": 0}),
+        (1, 3, {"Mod": 4, "WdSpd": 1}),
+        (1, 4, {"Mod": 3, "Quier": 0}),
+        (0, 3, {"Pow": 1, "WdSpd": 1}),
+    ],
+)
+def test_dry_blocks_explicit_fan_changes_before_write(runtime_modules, power, mode, changes):
+    module, _, _ = runtime_modules
+    coordinator = make_coordinator(module)
+    coordinator._publish_zone_readback(0, BASELINE)
+    current = {**BASELINE, "Pow": power, "Mod": mode}
+    coordinator.client.async_get_status = AsyncMock(return_value=current)
+
+    with pytest.raises(exceptions.GreeProtocolError, match="Dry"):
+        asyncio.run(coordinator.async_set_zone_options(0, changes))
+
+    coordinator.client.async_set_options.assert_not_awaited()
+    assert coordinator.zone_snapshot(0).values == current
+
+
+def test_dry_allows_room_setpoint_power_and_off_preselection(runtime_modules):
+    module, _, _ = runtime_modules
+    coordinator = make_coordinator(module)
+    dry = {**BASELINE, "Mod": 3}
+    off = {**dry, "Pow": 0}
+    coordinator.client.async_get_status = AsyncMock(side_effect=[
+        BASELINE, dry, BASELINE, {**BASELINE, "StTem": 5}, dry, off,
+        off, {**off, "WdSpd": 1},
+    ])
+
+    async def run():
+        await coordinator.async_set_zone_options(0, {"Mod": 3})
+        await coordinator.async_set_zone_options(1, {"StTem": 5})
+        await coordinator.async_set_zone_options(0, {"Pow": 0})
+        await coordinator.async_set_zone_options(0, {"WdSpd": 1, "Quier": 0})
+
+    asyncio.run(run())
+    assert coordinator.client.async_set_options.await_count == 4
+    coordinator.client.async_set_options.assert_awaited_with(
+        0, {"Pow": 0, "Mod": 3, "WdSpd": 1, "Quier": 0}
+    )

@@ -17,6 +17,7 @@ from homeassistant.util import dt as dt_util
 from .const import (
     COMMAND_VERIFY_DELAY_SECONDS,
     DUCTED_STATUS_COLUMNS,
+    HVAC_MODES,
     MASTER_REQUIRED_COLUMNS,
     MAX_QUERY_FAILURES,
     MAX_QUERY_PROPERTIES,
@@ -320,6 +321,16 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             current = await self._async_poll_zone_with_retry(config)
             merged = dict(current)
             merged.update(changes)
+
+            # Recheck under the lock in case the wall controller changed mode.
+            # Full master packets carry fan fields even for power-only commands.
+            if config.master and changes.keys() & {"WdSpd", "Quier"}:
+                if any(
+                    state["Pow"] and state["Mod"] == HVAC_MODES.index("dry")
+                    for state in (current, merged)
+                ):
+                    self._publish_zone_readback(zone_id, current)
+                    raise GreeProtocolError("Fan speed cannot be changed in Dry mode")
 
             command = {field: merged[field] for field in command_fields}
             await self.client.async_set_options(zone_id, command)

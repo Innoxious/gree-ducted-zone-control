@@ -37,6 +37,10 @@ Compatibility may vary with the Wi-Fi module and firmware.
   recheck when necessary and clear errors if a requested setting does not stick.
 - Validation of returned column names and values, including omitted properties.
 - Master power, Auto/Cool/Heat/Dry/Fan Only modes, and eight fan settings.
+  In Dry mode, Home Assistant hides the fan controls and the integration rejects
+  speed changes, including Quiet and Turbo. Enabled rooms retain temperature
+  control. Fan controls return automatically when you leave Dry, including
+  when you turn the master off to preselect a ventilation speed.
 - Room-zone enablement and target temperatures from 16 to 21 degrees Celsius.
 - Optional external Home Assistant temperature sensor for each zone.
 - AES-ECB and AES-GCM implementations. Live validation has covered AES-ECB;

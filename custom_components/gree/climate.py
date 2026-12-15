@@ -228,7 +228,6 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
             if master
             else [HVACMode.OFF, HVACMode.AUTO]
         )
-        self._attr_fan_modes = FAN_MODES if master else None
 
     @property
     def available(self) -> bool:
@@ -275,9 +274,14 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         return HVACMode.OFF
 
     @property
+    def fan_modes(self) -> list[str] | None:
+        """Allow preselection while off, even when the last mode was Dry."""
+        return FAN_MODES if self._master and self.hvac_mode != HVACMode.DRY else None
+
+    @property
     def fan_mode(self) -> str | None:
         """Return the master fan mode."""
-        if not self._master:
+        if self.fan_modes is None:
             return None
         quiet = self._value("Quier")
         if isinstance(quiet, (int, float)) and quiet >= 1:
@@ -290,9 +294,11 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
     @property
     def supported_features(self) -> ClimateEntityFeature:
         features = ClimateEntityFeature.TURN_ON | ClimateEntityFeature.TURN_OFF
-        if self._master:
-            return features | ClimateEntityFeature.FAN_MODE
-        return features | ClimateEntityFeature.TARGET_TEMPERATURE
+        if not self._master:
+            return features | ClimateEntityFeature.TARGET_TEMPERATURE
+        if self.fan_modes is not None:
+            features |= ClimateEntityFeature.FAN_MODE
+        return features
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to coordinator and optional external sensor updates."""
@@ -346,6 +352,8 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         if not self._master or fan_mode not in FAN_MODES:
             raise HomeAssistantError(f"Unsupported fan mode: {fan_mode}")
+        if self.hvac_mode == HVACMode.DRY:
+            raise HomeAssistantError("Fan speed cannot be changed in Dry mode")
         if fan_mode == "Turbo":
             await self._async_command({"WdSpd": 6, "Quier": 0})
         elif fan_mode == "Quiet":

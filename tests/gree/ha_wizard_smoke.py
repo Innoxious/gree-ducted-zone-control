@@ -15,11 +15,13 @@ from pathlib import Path
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 from homeassistant import bootstrap, config_entries, data_entry_flow, loader
+from homeassistant.components.climate import ClimateEntityFeature
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry
 from homeassistant.setup import async_setup_component
 
-from custom_components.gree.const import GENERIC_ECB_KEY
+from custom_components.gree.const import FAN_MODES, GENERIC_ECB_KEY
 
 MAC = "001122334455"
 SESSION_KEY = b"test fixture key"
@@ -90,6 +92,37 @@ async def setup_flow(hass):
     )
 
 
+async def check_dry_mode(hass, coordinator):
+    """Verify HA state and fan actions across externally reported mode changes."""
+    master = "climate.gree_zone_controller"
+    for power, mode, expected in [
+        (1, 3, "dry"), (1, 1, "cool"), (1, 3, "dry"), (0, 3, "off"), (1, 4, "fan_only")
+    ]:
+        coordinator._publish_zone_readback(0, {**MASTER, "Pow": power, "Mod": mode})
+        state = hass.states.get(master)
+        assert state.state == expected, state
+        attributes = state.attributes
+        fan_supported = attributes["supported_features"] & ClimateEntityFeature.FAN_MODE
+        if expected != "dry":
+            assert fan_supported and attributes["fan_modes"] == FAN_MODES
+            assert attributes["fan_mode"] == "Low"
+            continue
+        assert not fan_supported
+        assert "fan_modes" not in attributes and "fan_mode" not in attributes
+        room = hass.states.get("climate.first_room").attributes
+        assert room["supported_features"] & ClimateEntityFeature.TARGET_TEMPERATURE
+        assert room["temperature"] == 20
+        for speed in ("Low", "Quiet", "Turbo"):
+            try:
+                await hass.services.async_call(
+                    "climate", "set_fan_mode",
+                    {"entity_id": master, "fan_mode": speed}, blocking=True,
+                )
+            except HomeAssistantError:
+                continue
+            raise AssertionError(f"Dry accepted {speed}")
+
+
 async def new_controller(hass, port):
     flow = await setup_flow(hass)
     assert flow["step_id"] == "connect", flow
@@ -123,6 +156,8 @@ async def new_controller(hass, port):
     assert hass.states.get("climate.first_room").attributes["temperature"] == 20
     assert entry.unique_id == MAC and len(entry.subentries) == 2
     assert hass.services.has_service("gree", "get_prop_values")
+
+    await check_dry_mode(hass, entry.runtime_data)
 
     subentries = hass.config_entries.subentries
     zone = next(subentry for subentry in entry.subentries.values() if subentry.unique_id == "1")

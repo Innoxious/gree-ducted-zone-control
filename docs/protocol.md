@@ -15,6 +15,15 @@ Zone 0 represents the master on the tested setup. It controls `Pow`, `Mod`,
 decoded as `StTem + 16` degrees Celsius. Conventional `SetTem` behavior does not
 apply to this controller.
 
+## Fan control in Dry mode
+
+The integration blocks explicit master `WdSpd` and `Quier` changes if either
+the freshly read state or the proposed state has power on and `Mod=3` (Dry).
+This check runs under the command lock before the write. Power and mode
+commands still carry the current fan fields in the full master packet.
+With `Pow=0`, a retained `Mod=3` allows fan preselection. Room `StTem` writes
+are independent of the master mode.
+
 ## Returned properties
 
 The tested controller returned these 22 columns:
