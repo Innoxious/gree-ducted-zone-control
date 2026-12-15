@@ -123,6 +123,7 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._client: GreeDuctedClient | None = None
         self._rooms: list[config_entries.ConfigSubentryData] = []
         self._pending_rooms: list[int] = []
+        self._room_names: dict[int, str | None] = {}
         self._preview_entry = None
 
     @property
@@ -237,11 +238,10 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_rooms()
 
         try:
-            if self._preview_entry is not None:
-                self._pending_rooms = await self._preview_entry.runtime_data.async_discover_rooms()
-            else:
-                assert self._client is not None
-                self._pending_rooms = await self._client.async_discover_rooms()
+            source = self._preview_entry.runtime_data if self._preview_entry else self._client
+            assert source is not None
+            self._room_names = await source.async_discover_room_names()
+            self._pending_rooms = list(self._room_names)
         except GreeError:
             if self._preview_entry is not None:
                 return self.async_abort(reason="preview_unavailable")
@@ -251,7 +251,10 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if self._preview_entry is not None:
                 return self.async_abort(reason="preview_empty")
             return await self.async_step_rooms()
-        options = {str(zone): f"Zone {zone}" for zone in self._pending_rooms}
+        options = {
+            str(zone): f"Zone {zone} · {name}" if name else f"Zone {zone}"
+            for zone, name in self._room_names.items()
+        }
         return self.async_show_form(
             step_id="select_rooms",
             data_schema=vol.Schema({vol.Optional("zones"): cv.multi_select(options)}),
@@ -278,7 +281,7 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     vol.Optional(CONF_ALWAYS_OPEN, default=False): bool,
                     vol.Optional("skip", default=False): bool,
                 }),
-                user_input or {CONF_NAME: f"Zone {zone_id}"},
+                user_input or {CONF_NAME: self._room_names[zone_id] or f"Zone {zone_id}"},
             ),
             errors=errors,
         )

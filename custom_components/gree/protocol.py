@@ -23,15 +23,30 @@ from .const import (
     MAX_PROPERTY_NAME_LENGTH,
     MAX_STATUS_BYTES,
     MAX_STATUS_COLUMNS,
+    POLL_GAP_SECONDS,
     ZONE_REQUIRED_COLUMNS,
 )
 from .exceptions import (
     GreeCommunicationError,
     GreeEncryptionError,
+    GreeError,
     GreeProtocolError,
     GreeResponseAlignmentError,
     GreeTimeoutError,
 )
+
+
+# Only presets matched to the wall panel. The manual's list is not wire order.
+ROOM_PRESETS = {2: "Lounge", 3: "Dining", 6: "Office"}
+
+
+def room_name(values: Mapping[str, Any]) -> str | None:
+    """Translate a wall-panel preset and its zero-based room number."""
+    preset, number = values.get("RmType"), values.get("RmNum")
+    if type(preset) is not int or type(number) is not int or not 0 <= number < 8:
+        return None
+    name = ROOM_PRESETS.get(preset)
+    return f"{name}_{number + 1}" if name else None
 
 
 def master_mode(values: Mapping[str, Any]) -> str | None:
@@ -211,6 +226,23 @@ class GreeDuctedClient:
             if zone_id != 0:  # 00 is the master.
                 rooms.add(zone_id)
         return sorted(rooms)
+
+    async def async_discover_room_names(self) -> dict[int, str | None]:
+        """Keep every discovered room even if optional naming reads fail."""
+        rooms: dict[int, str | None] = dict.fromkeys(await self.async_discover_rooms())
+        # Bound the extra time spent holding the controller lock during setup.
+        try:
+            async with asyncio.timeout(5):
+                for zone_id in rooms:
+                    await asyncio.sleep(POLL_GAP_SECONDS)
+                    try:
+                        values = await self.async_get_status(zone_id, ["RmType", "RmNum"])
+                    except GreeError:
+                        continue
+                    rooms[zone_id] = room_name(values)
+        except TimeoutError:
+            pass
+        return rooms
 
     async def async_validate_zone(self, zone_id: int, *, master: bool) -> None:
         """Check that a controller or room provides the expected status fields."""

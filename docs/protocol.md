@@ -24,6 +24,12 @@ confidence but does not verify operation on every installation.
 - A legacy `subDev` request returns a `subList` containing the master and
   configured rooms. A room being present or having `Pow=1` does not establish
   that it must remain enabled. Valve flags are insufficient evidence too.
+- On the tested panel, room status `RmType` codes 2, 3 and 6 correspond to
+  Lounge, Dining and Office. `RmNum` is zero-based. For example, type 6
+  with number 1 displays as `Office_2`. The `name` property identifies the
+  gateway. Discovery reads these two optional fields separately for each room
+  with a five-second total budget. Missing or unknown names fall back to the
+  zone number. No preset is inferred from the order in the manual.
 - Master `Mod` codes are 1 Cool, 2 Heat, 3 Dry, 4 Fan and 5 Auto. Power is
   separate. The Home Assistant room mode Auto means enabled. It does not send
   a master mode command. In master Auto, a room setpoint may read back

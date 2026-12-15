@@ -160,11 +160,11 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             return None
         return wifi_firmware_version(values.get("hid"))
 
-    async def async_discover_rooms(self) -> list[int]:
+    async def async_discover_room_names(self) -> dict[int, str | None]:
         """Serialize an installer’s read-only discovery with normal polling."""
         async with self._request_lock:
             self._check_running()
-            return await self.client.async_discover_rooms()
+            return await self.client.async_discover_room_names()
 
     async def async_validate_room(self, zone_id: int) -> None:
         """Check a proposed room using the active controller's request lock."""

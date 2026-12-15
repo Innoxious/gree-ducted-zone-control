@@ -72,3 +72,26 @@ def test_rejects_invalid_discovery_reply(fields):
 def test_no_room_candidates(devices):
     client = client_with_reply({"t": "subList", "list": devices})
     assert asyncio.run(client.async_discover_rooms()) == []
+
+
+@pytest.mark.parametrize(
+    ("preset", "number", "expected"),
+    [(2, 0, "Lounge_1"), (3, 0, "Dining_1"), (6, 0, "Office_1"),
+     (6, 1, "Office_2"), (99, 0, None), (6, -1, None), (6, 8, None),
+     (6, True, None), (6, None, None), ("2", 0, None), ([], 0, None)],
+)
+def test_room_preset_labels(preset, number, expected):
+    assert protocol.room_name({"RmType": preset, "RmNum": number}) == expected
+
+
+def test_optional_name_reads_preserve_room_selection(monkeypatch):
+    client = client_with_reply({})
+    client.async_discover_rooms = AsyncMock(return_value=[1, 2, 3])
+    client.async_get_status = AsyncMock(
+        side_effect=[exceptions.GreeTimeoutError(), {}, {"RmType": 6, "RmNum": 2}]
+    )
+    monkeypatch.setattr(protocol, "POLL_GAP_SECONDS", 0)
+    assert asyncio.run(client.async_discover_room_names()) == {1: None, 2: None, 3: "Office_3"}
+    client.async_get_status.assert_has_awaits(
+        [call(zone, ["RmType", "RmNum"]) for zone in (1, 2, 3)]
+    )

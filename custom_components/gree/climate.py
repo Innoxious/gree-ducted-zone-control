@@ -263,16 +263,15 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
 
     async def async_setup_controller_device(self, entry_id: str) -> None:
         """Cache controller details on the master before HA registers it."""
-        device = DeviceInfo(
+        version = await self.coordinator.async_read_firmware_version(self._zone_id)
+        # Omit unknown firmware so a failed read preserves the registry value.
+        self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry_id)},
             name=self._attr_name,
             manufacturer="Gree",
             model="Ducted zone controller",
+            **({"sw_version": version} if version is not None else {}),
         )
-        version = await self.coordinator.async_read_firmware_version(self._zone_id)
-        if version is not None:
-            device["sw_version"] = version
-        self._attr_device_info = device
 
     @property
     def available(self) -> bool:

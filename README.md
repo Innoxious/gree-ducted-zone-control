@@ -89,8 +89,10 @@ before replacing it.
    Ducted Zone Control**. Enter the module IP or hostname. The wizard can
    look up the MAC address or accept it manually.
 3. Choose the detected rooms you want to control, then name each one. If
-   discovery is unavailable, use **Add a room** and enter the number from the
-   wall controller. A Home Assistant temperature sensor is optional. Mark
+   the panel uses a recognized preset (Dining, Lounge or Office), the wizard
+   suggests the panel name including its number. You can edit the name. Other
+   presets use **Zone N**. If discovery is unavailable, use **Add a room**
+   and enter the number from the wall controller. A Home Assistant temperature sensor is optional. Mark
    **Always open** only for rooms designated that way on the panel. Select
    **Finish setup** when ready.
 4. Verify that **Devices & services** shows one master climate entity and one

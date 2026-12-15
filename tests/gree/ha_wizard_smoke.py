@@ -66,6 +66,8 @@ class SimulatedController(asyncio.DatagramProtocol):
             elif message["t"] == "status":
                 zone = int(message["mac"][-2:])
                 status = MASTER if zone == 0 else ROOM if zone in (1, 2) else {}
+                if zone == 1:
+                    status = {**status, "RmType": 6, "RmNum": 1}
                 if "hid" in message["cols"]:
                     self.firmware_reads += 1
                     if zone == 0 and self.firmware_reads == 1:
@@ -290,6 +292,11 @@ async def check_room_limits(hass, entry):
         send.assert_awaited_once_with(1, 30, minimum=20.5, maximum=30)
 
 
+def suggested_name(flow):
+    field = next(k for k in flow["data_schema"].schema if k == "name")
+    return field.description["suggested_value"]
+
+
 async def connect_controller(hass, port):
     flow = await setup_flow(hass)
     assert flow["step_id"] == "connect", flow
@@ -316,6 +323,7 @@ async def new_controller(hass, port, controller):
         flow["flow_id"], {"zones": ["9", "1"]}
     )
     assert result["step_id"] == "name_room" and result["description_placeholders"]["zone_id"] == "1"
+    assert suggested_name(result) == "Office_2"
     result = await hass.config_entries.flow.async_configure(
         flow["flow_id"], {"name": " "}
     )
@@ -324,6 +332,7 @@ async def new_controller(hass, port, controller):
         flow["flow_id"], {"name": " First room ", "temp_sensor": "sensor.initial", "always_open": True}
     )
     assert result["step_id"] == "name_room" and result["description_placeholders"]["zone_id"] == "9"
+    assert suggested_name(result) == "Zone 9"
     result = await hass.config_entries.flow.async_configure(
         flow["flow_id"], {"name": "Unresponsive"}
     )
@@ -369,6 +378,7 @@ async def new_controller(hass, port, controller):
     ]:
         preview = await hass.config_entries.flow.async_configure(preview["flow_id"], values)
         assert preview["step_id"] == step, preview
+    assert suggested_name(preview) == "Office_2"
     end = await hass.config_entries.flow.async_configure(
         preview["flow_id"], {"name": "Preview only", "always_open": False}
     )
