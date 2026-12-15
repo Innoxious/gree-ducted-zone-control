@@ -10,6 +10,7 @@ from gree_hass_import import load_protocol_modules
 protocol, exceptions = load_protocol_modules()
 
 ROOM = {"Pow": 1, "StTem": 4}
+MASTER = {"Pow": 1, "Mod": 4, "WdSpd": 1, "Quier": 0}
 
 
 @pytest.fixture
@@ -38,7 +39,7 @@ def test_explicit_close_rejected_before_io(coordinator, changes):
 def test_setpoint_cannot_echo_off_or_unknown_power(coordinator, power):
     coordinator._publish_zone_readback(2, ROOM)
     current = {**ROOM, "Pow": power}
-    coordinator.client.async_get_status.return_value = current
+    coordinator.client.async_get_status.side_effect = [MASTER, current]
 
     with pytest.raises(exceptions.GreeProtocolError, match="Always-open"):
         asyncio.run(coordinator.async_set_zone_options(2, {"StTem": 3}))
@@ -53,7 +54,7 @@ def test_protected_room_setpoint_uses_single_verified_write(
     module, _, _ = runtime_modules
     monkeypatch.setattr(module, "COMMAND_VERIFY_DELAY_SECONDS", 0)
     settled = {**ROOM, "StTem": 3}
-    coordinator.client.async_get_status.side_effect = [ROOM, ROOM, settled]
+    coordinator.client.async_get_status.side_effect = [MASTER, ROOM, ROOM, settled]
 
     asyncio.run(coordinator.async_set_zone_options(2, {"StTem": 3}))
 
