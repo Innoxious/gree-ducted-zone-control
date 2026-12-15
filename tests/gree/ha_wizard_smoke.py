@@ -16,7 +16,7 @@ from unittest.mock import patch
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
 from homeassistant import bootstrap, config_entries, data_entry_flow, loader
-from homeassistant.components.climate import ClimateEntityFeature
+from homeassistant.components.climate import DATA_COMPONENT, ClimateEntityFeature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry, entity_registry
@@ -227,6 +227,48 @@ async def check_always_open(hass, entity_id):
         raise AssertionError(f"Always-open room accepted {action}")
 
 
+async def check_room_limits(hass, entry):
+    """Edit one controller, retaining the actual setpoint outside the new range."""
+    rooms = ("climate.first_room", "climate.second_room")
+    for room in rooms:
+        await wait_for(lambda: hass.states.is_state(room, "auto"))
+        attrs = hass.states.get(room).attributes
+        assert (attrs["min_temp"], attrs["max_temp"]) == (16, 21)
+
+    options = hass.config_entries.options
+    flow = await options.async_init(entry.entry_id)
+    assert flow["step_id"] == "init", flow
+    for minimum in (20.25, 30):
+        result = await options.async_configure(
+            flow["flow_id"], {"min_temp": minimum, "max_temp": 30}
+        )
+        assert result["errors"] == {"base": "invalid_limits"}, result
+    previous = entry.runtime_data
+    result = await options.async_configure(
+        flow["flow_id"], {"min_temp": 20.5, "max_temp": 30}
+    )
+    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY, result
+    await wait_for(lambda: entry.runtime_data is not previous)
+    for room in rooms:
+        await wait_for(lambda: hass.states.is_state(room, "auto"))
+        attrs = hass.states.get(room).attributes
+        assert (attrs["min_temp"], attrs["max_temp"]) == (20.5, 30), attrs
+        assert attrs["temperature"] == 20
+
+    entity = hass.data[DATA_COMPONENT].get_entity(rooms[0])
+    with patch.object(entry.runtime_data, "async_set_zone_options") as send:
+        for value in (20, 30.5):
+            try:
+                await entity.async_set_temperature(temperature=value)
+            except HomeAssistantError:
+                continue
+            raise AssertionError(f"Room accepted {value}°C")
+        send.assert_not_awaited()
+        await entity.async_set_temperature(temperature=30)
+        send.assert_awaited_once()
+        assert send.await_args.args[1]["StTem"] == 14
+
+
 async def connect_controller(hass, port):
     flow = await setup_flow(hass)
     assert flow["step_id"] == "connect", flow
@@ -300,6 +342,7 @@ async def new_controller(hass, port, controller):
     await check_dry_mode(hass, entry.runtime_data)
     await check_always_open(hass, "climate.first_room")
     assert "off" in hass.states.get("climate.second_room").attributes["hvac_modes"]
+    await check_room_limits(hass, entry)
 
     subentries = hass.config_entries.subentries
     zone = next(subentry for subentry in entry.subentries.values() if subentry.unique_id == "1")
@@ -324,6 +367,10 @@ async def new_controller(hass, port, controller):
 
     # The simulated module omitted hid on reload. Keep the last known version.
     assert device_registry.async_get(hass).async_get(device.id).sw_version == "1.27"
+    hass.states.async_set("sensor.example", "12", {"unit_of_measurement": "°C"})
+    await wait_for(
+        lambda: hass.states.get("climate.first_room").attributes.get("current_temperature") == 12
+    )
 
     other_zone = next(subentry for subentry in entry.subentries.values() if subentry.unique_id == "2")
     previous_coordinator = entry.runtime_data
@@ -340,6 +387,16 @@ async def new_controller(hass, port, controller):
     assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY, result
     await wait_for(lambda: hass.states.is_state("climate.second_room", "auto"))
     await check_always_open(hass, "climate.second_room")
+    assert hass.states.get("climate.second_room").attributes["min_temp"] == 20.5
+    # Existing installations predate both options.
+    previous_coordinator = entry.runtime_data
+    hass.config_entries.async_update_entry(
+        entry, options={k: v for k, v in entry.options.items() if k not in ("min_temp", "max_temp")}
+    )
+    await wait_for(lambda: entry.runtime_data is not previous_coordinator)
+    await wait_for(lambda: hass.states.is_state("climate.first_room", "auto"))
+    attrs = hass.states.get("climate.first_room").attributes
+    assert (attrs["min_temp"], attrs["max_temp"]) == (16, 21)
     coordinator = entry.runtime_data
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert coordinator._stopped
@@ -353,6 +410,7 @@ async def stage_import(hass):
         states = [(state.entity_id, state.state) for state in hass.states.async_all("climate")]
         raise AssertionError(f"YAML climate entities did not load: {states}") from err
     registry = entity_registry.async_get(hass)
+    assert hass.states.get("climate.legacy_room").attributes["max_temp"] == 24.5
     registry.async_update_entity("climate.legacy_room", name="Custom room label")
     flow = await setup_flow(hass)
     assert flow["step_id"] == "user", flow
@@ -392,7 +450,7 @@ async def main():
         if scenario == "import":
             configuration["climate"] = [
                 {"platform": "gree", "host": TCP_HOST, "port": port, "mac": MAC,
-                 "zone_id": 0, "master": True, "name": "Legacy master"},
+                 "zone_id": 0, "master": True, "name": "Legacy master", "max_temp": 24.5},
                 {"platform": "gree", "host": TCP_HOST, "port": port, "mac": MAC,
                  "zone_id": 1, "name": "Legacy room", "temp_sensor": "sensor.example",
                  "always_open": True},
@@ -408,6 +466,7 @@ async def main():
                 await wait_for(lambda: hass.states.is_state("climate.legacy_room", "auto"))
                 entry = hass.config_entries.async_get_entry((directory / "controller_entry").read_text())
                 adopted = entity_registry.async_get(hass).async_get("climate.legacy_room")
+                assert hass.states.get("climate.legacy_room").attributes["max_temp"] == 24.5
                 assert adopted.unique_id == f"climate.gree_{MAC}_1"
                 assert adopted.name == "Custom room label"
                 assert adopted.config_entry_id == entry.entry_id

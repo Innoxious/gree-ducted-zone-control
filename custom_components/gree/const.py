@@ -8,6 +8,8 @@ DATA_QUERY_TARGETS = "query_targets"
 DATA_YAML_CONTROLLERS = "yaml_controllers"
 
 CONF_TARGET_TEMP_STEP = "target_temp_step"
+CONF_MIN_TEMP = "min_temp"
+CONF_MAX_TEMP = "max_temp"
 CONF_TEMP_SENSOR = "temp_sensor"
 CONF_ENCRYPTION_KEY = "encryption_key"
 CONF_UID = "uid"
@@ -41,8 +43,13 @@ QUERY_REQUEST_TIMEOUT = 3
 QUERY_TOTAL_TIMEOUT = 30
 MAX_QUERY_FAILURES = 5
 
-MIN_TEMP = 16
-MAX_TEMP = 21
+# StTem is always relative to 16°C, independent of the allowed room targets.
+SETPOINT_OFFSET_C = 16
+MIN_TARGET_C = 16
+MAX_TARGET_C = 30
+TARGET_LIMIT_STEP_C = 0.5
+DEFAULT_MIN_TEMP = 16
+DEFAULT_MAX_TEMP = 21
 
 # Off is a power change. The controller retains Mod while powered down.
 MASTER_MODE_CODES = {"auto": 5, "cool": 1, "heat": 2, "dry": 3, "fan_only": 4}

@@ -43,13 +43,18 @@ from .const import (
     CONF_ENCRYPTION_VERSION,
     CONF_MASTER,
     CONF_MAX_ONLINE_ATTEMPTS,
+    CONF_MAX_TEMP,
+    CONF_MIN_TEMP,
     CONF_TARGET_TEMP_STEP,
     CONF_TEMP_SENSOR,
     CONF_UID,
     CONF_ZONE_ID,
     DATA_COORDINATORS,
     DATA_QUERY_TARGETS,
+    DATA_YAML_CONTROLLERS,
     DEFAULT_MAX_ONLINE_ATTEMPTS,
+    DEFAULT_MAX_TEMP,
+    DEFAULT_MIN_TEMP,
     DEFAULT_NAME,
     DEFAULT_PORT,
     DEFAULT_TARGET_TEMP_STEP,
@@ -58,14 +63,14 @@ from .const import (
     FAN_MODES,
     FAN_MODES_WITHOUT_TURBO,
     MASTER_MODE_CODES,
-    MAX_TEMP,
-    MIN_TEMP,
     TURBO_SPEED,
+    SETPOINT_OFFSET_C,
 )
 from .configuration import controller_mac, make_client, zone_config
 from .coordinator import GreeDuctedCoordinator, ZoneSnapshot, supports_turbo
 from .exceptions import GreeError
 from .protocol import master_mode
+from .limits import target_limit, target_limits
 
 _LOGGER = logging.getLogger(__name__)
 _HAS_NATIVE_TEMPERATURE = hasattr(ClimateEntity, "native_temperature_unit")
@@ -96,6 +101,8 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
         vol.Required(CONF_ZONE_ID): vol.All(vol.Coerce(int), vol.Range(min=0, max=99)),
         vol.Optional(CONF_MASTER, default=False): cv.boolean,
         vol.Optional(CONF_ALWAYS_OPEN, default=False): cv.boolean,
+        vol.Optional(CONF_MIN_TEMP): target_limit,
+        vol.Optional(CONF_MAX_TEMP): target_limit,
         vol.Optional(CONF_TIMEOUT, default=DEFAULT_TIMEOUT): vol.Coerce(float),
         vol.Optional(
             CONF_TARGET_TEMP_STEP, default=DEFAULT_TARGET_TEMP_STEP
@@ -136,6 +143,13 @@ async def async_setup_platform(
     controller_key = (host, port, mac, encryption_version, uid)
 
     domain_data = hass.data.setdefault(DOMAIN, {})
+    # Use all declarations so a limit set only on the master also applies to
+    # rooms loaded before it. Do not let the first platform decide the range.
+    zones = domain_data.get(DATA_YAML_CONTROLLERS, {}).get(mac, [config])
+    try:
+        limits = target_limits(*zones)
+    except ValueError as err:
+        raise HomeAssistantError(str(err)) from err
     coordinators: dict[tuple[Any, ...], GreeDuctedCoordinator] = domain_data.setdefault(
         DATA_COORDINATORS, {}
     )
@@ -159,7 +173,7 @@ async def async_setup_platform(
             ", ".join(configured_legacy_options),
         )
 
-    async_add_entities([_zone_entity(coordinator, config)])
+    async_add_entities([_zone_entity(coordinator, config, limits)])
 
 
 async def async_setup_entry(
@@ -169,18 +183,21 @@ async def async_setup_entry(
 ) -> None:
     """Publish the controller and each room using the same identities as YAML."""
     coordinator = entry.runtime_data
-    master = _zone_entity(coordinator, entry.data[CONF_MASTER])
+    limits = target_limits(entry.options)
+    master = _zone_entity(coordinator, entry.data[CONF_MASTER], limits)
     await master.async_setup_controller_device(entry.entry_id)
     async_add_entities([master])
     for subentry in entry.subentries.values():
         async_add_entities(
-            [_zone_entity(coordinator, subentry.data)],
+            [_zone_entity(coordinator, subentry.data, limits)],
             config_subentry_id=subentry.subentry_id,
         )
 
 
 def _zone_entity(
-    coordinator: GreeDuctedCoordinator, config: Mapping[str, Any]
+    coordinator: GreeDuctedCoordinator,
+    config: Mapping[str, Any],
+    limits: Mapping[str, float],
 ) -> GreeDuctedClimate:
     return GreeDuctedClimate(
         coordinator=coordinator,
@@ -188,6 +205,8 @@ def _zone_entity(
         mac=coordinator.client.mac,
         zone_id=config[CONF_ZONE_ID],
         master=config.get(CONF_MASTER, False),
+        min_temp=limits[CONF_MIN_TEMP],
+        max_temp=limits[CONF_MAX_TEMP],
         target_temperature_step=config.get(CONF_TARGET_TEMP_STEP, DEFAULT_TARGET_TEMP_STEP),
         temp_sensor_entity_id=config.get(CONF_TEMP_SENSOR),
         disable_available_check=config.get(CONF_DISABLE_AVAILABLE_CHECK, False),
@@ -214,6 +233,8 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         target_temperature_step: float,
         temp_sensor_entity_id: str | None,
         disable_available_check: bool,
+        min_temp: float = DEFAULT_MIN_TEMP,
+        max_temp: float = DEFAULT_MAX_TEMP,
     ) -> None:
         super().__init__(coordinator)
         self._attr_name = name
@@ -221,6 +242,8 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         self._zone_id = zone_id
         self._master = master
         self._always_open = coordinator.zone_always_open(zone_id)
+        self._attr_min_temp = DEFAULT_MIN_TEMP if master else min_temp
+        self._attr_max_temp = DEFAULT_MAX_TEMP if master else max_temp
         self._attr_target_temperature_step = target_temperature_step
         self._temp_sensor_entity_id = temp_sensor_entity_id
         self._disable_available_check = disable_available_check
@@ -271,19 +294,11 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         if self._master or self.coordinator.master_in_auto:
             return None
         value = self._value("StTem")
-        return float(value) + MIN_TEMP if value is not None else None
+        return float(value) + SETPOINT_OFFSET_C if value is not None else None
 
     if not _HAS_NATIVE_TEMPERATURE:
         current_temperature = native_current_temperature
         target_temperature = native_target_temperature
-
-    @property
-    def min_temp(self) -> float:
-        return MIN_TEMP
-
-    @property
-    def max_temp(self) -> float:
-        return MAX_TEMP
 
     @property
     def hvac_mode(self) -> HVACMode:
@@ -364,11 +379,14 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         if temperature is None or self._master or self._value("Pow") == 0:
             return
         temperature = float(temperature)
-        if not MIN_TEMP <= temperature <= MAX_TEMP:
+        if not self.min_temp <= temperature <= self.max_temp:
             raise HomeAssistantError(
-                f"Temperature must be between {MIN_TEMP} and {MAX_TEMP}°C"
+                f"Temperature must be between {self.min_temp:g} and {self.max_temp:g}°C"
             )
-        await self._async_command({"StTem": round(temperature - MIN_TEMP)})
+        encoded = round(temperature - SETPOINT_OFFSET_C)
+        if not self.min_temp <= encoded + SETPOINT_OFFSET_C <= self.max_temp:
+            raise HomeAssistantError("Rounded target would exceed the room limits")
+        await self._async_command({"StTem": encoded})
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         if hvac_mode not in self._attr_hvac_modes:

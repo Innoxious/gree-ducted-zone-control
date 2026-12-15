@@ -6,7 +6,7 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PORT
+from homeassistant.const import CONF_HOST, CONF_MAC, CONF_NAME, CONF_PORT, UnitOfTemperature
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
 from homeassistant.helpers import config_validation as cv, selector
@@ -19,15 +19,21 @@ from .const import (
     CONF_ENCRYPTION_KEY,
     CONF_ENCRYPTION_VERSION,
     CONF_MASTER,
+    CONF_MAX_TEMP,
+    CONF_MIN_TEMP,
     CONF_TEMP_SENSOR,
     CONF_ZONE_ID,
     DATA_YAML_CONTROLLERS,
     DEFAULT_PORT,
     DEFAULT_TIMEOUT,
     DOMAIN,
+    MAX_TARGET_C,
+    MIN_TARGET_C,
+    TARGET_LIMIT_STEP_C,
     ZONE_SUBENTRY,
 )
 from .exceptions import GreeCommunicationError, GreeEncryptionError, GreeError
+from .limits import target_limits
 from .protocol import GreeDuctedClient
 
 try:
@@ -35,11 +41,30 @@ try:
 except ImportError:
     InvalidSchema = vol.Invalid
 
+
+def _limit_fields(options: Mapping[str, Any]) -> dict:
+    """Show Celsius bounds even when Home Assistant displays Fahrenheit."""
+    limits = target_limits(options)
+    return {
+        vol.Required(key, default=limits[key]): selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=MIN_TARGET_C,
+                max=MAX_TARGET_C,
+                step=TARGET_LIMIT_STEP_C,
+                unit_of_measurement=UnitOfTemperature.CELSIUS,
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
+        for key in (CONF_MIN_TEMP, CONF_MAX_TEMP)
+    }
+
+
 CONTROLLER_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_HOST): cv.string,
         vol.Optional(CONF_MAC): cv.string,
         vol.Optional(CONF_NAME, default="Gree Zone Controller"): cv.string,
+        **_limit_fields({}),
         vol.Optional("advanced"): section(
             vol.Schema(
                 {
@@ -94,6 +119,7 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         self._controller: dict[str, Any] = {}
+        self._limits: dict[str, float] = {}
         self._client: GreeDuctedClient | None = None
         self._rooms: list[config_entries.ConfigSubentryData] = []
         self._pending_rooms: list[int] = []
@@ -121,6 +147,10 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             port = advanced.get(CONF_PORT, DEFAULT_PORT)
             encryption = int(advanced.get(CONF_ENCRYPTION_VERSION, "1"))
             key = advanced.get(CONF_ENCRYPTION_KEY) or None
+            try:
+                self._limits = target_limits(user_input)
+            except ValueError:
+                errors["base"] = "invalid_limits"
             if not host or any(c.isspace() for c in host) or "/" in host:
                 errors[CONF_HOST] = "invalid_host"
             if not name:
@@ -260,6 +290,7 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_create_entry(
             title=self._controller[CONF_MASTER][CONF_NAME],
             data=self._controller,
+            options=self._limits,
             subentries=self._rooms,
         )
 
@@ -296,6 +327,10 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         shared_fields = [field for field in CONTROLLER_FIELDS if field != CONF_MAC]
         if any(zone.get(field) != master.get(field) for zone in zones for field in shared_fields):
             return self.async_abort(reason="inconsistent_yaml")
+        try:
+            self._limits = target_limits(*zones)
+        except ValueError:
+            return self.async_abort(reason="invalid_yaml_limits")
 
         self._controller = {field: master[field] for field in shared_fields if field in master}
         self._controller.update({
@@ -320,9 +355,43 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     @classmethod
     @callback
+    def async_supports_options_flow(cls, config_entry):
+        """Only offer room limits for ducted controllers."""
+        return bool(config_entry.data.get(CONF_DUCTED))
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        """Allow editing an existing controller's room target limits."""
+        return GreeOptionsFlow()
+
+    @classmethod
+    @callback
     def async_get_supported_subentry_types(cls, config_entry):
         """Expose room management on this controller's device page."""
         return {ZONE_SUBENTRY: GreeRoomFlow} if config_entry.data.get(CONF_DUCTED) else {}
+
+
+class GreeOptionsFlow(config_entries.OptionsFlow):
+    """Edit all room limits together and let the entry listener reload the rooms."""
+
+    async def async_step_init(self, user_input=None):
+        options = self.config_entry.options
+        errors = {}
+        if user_input is not None:
+            try:
+                limits = target_limits(user_input)
+            except ValueError:
+                errors["base"] = "invalid_limits"
+            else:
+                return self.async_create_entry(data={**options, **limits}, title="")
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(_limit_fields(options)), user_input or {}
+            ),
+            errors=errors,
+        )
 
 
 class GreeRoomFlow(config_entries.ConfigSubentryFlow):

@@ -30,10 +30,13 @@
         "data": {
           "host": "IP address or hostname",
           "mac": "Wi-Fi module MAC address",
-          "name": "Controller name"
+          "name": "Controller name",
+          "min_temp": "Minimum room target",
+          "max_temp": "Maximum room target"
         },
         "data_description": {
-          "mac": "Use the physical Wi-Fi module’s 12-digit MAC address without a zone suffix."
+          "mac": "Use the physical Wi-Fi module’s 12-digit MAC address without a zone suffix.",
+          "min_temp": "These limits apply to target temperatures for every room on this controller."
         },
         "sections": {
           "advanced": {
@@ -114,13 +117,30 @@
       "invalid_key": "The key must be 16 bytes.",
       "cannot_connect": "Could not reach the controller. Check its address and UDP port.",
       "encryption_failed": "Could not read the controller’s encrypted status. Check the encryption settings.",
-      "invalid_controller": "The device did not return the expected ducted master status. Check that this is a Gree Zone Control System."
+      "invalid_controller": "The device did not return the expected ducted master status. Check that this is a Gree Zone Control System.",
+      "invalid_limits": "Choose limits from 16 to 30°C in 0.5°C steps. The minimum must be lower than the maximum."
     },
     "abort": {
       "already_configured": "This controller is already set up.",
       "use_yaml_import": "This controller already runs from YAML. Start setup again and choose Import existing YAML.",
       "invalid_yaml": "The YAML needs one master and a different zone number for each room.",
-      "inconsistent_yaml": "Every zone on this controller must use the same address, port, timeout and encryption settings before it can be imported."
+      "inconsistent_yaml": "Every zone on this controller must use the same address, port, timeout and encryption settings before it can be imported.",
+      "invalid_yaml_limits": "Use one consistent set of room limits for this controller. Choose limits from 16 to 30°C in 0.5°C steps. The minimum must be lower than the maximum."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Room target temperatures",
+        "description": "Set the range Home Assistant can request for all rooms on this controller. Changing it leaves existing temperatures unchanged.",
+        "data": {
+          "min_temp": "Minimum room target",
+          "max_temp": "Maximum room target"
+        }
+      }
+    },
+    "error": {
+      "invalid_limits": "Choose limits from 16 to 30°C in 0.5°C steps. The minimum must be lower than the maximum."
     }
   },
   "config_subentries": {
