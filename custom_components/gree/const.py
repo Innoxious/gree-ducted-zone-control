@@ -31,9 +31,8 @@ POLL_RETRIES = 1
 COMMAND_VERIFY_DELAY_SECONDS = 1
 STALE_KEY_FAILURE_POLLS = 3
 
-# The deployed controller accepts this count in its normal poll. Never probe
-# larger counts automatically; also bound the actual UTF-8 status JSON size.
-MAX_STATUS_COLUMNS = 22
+# Leave headroom on modules that drop or reset on oversized status requests.
+MAX_STATUS_COLUMNS = 20
 MAX_STATUS_BYTES = 512
 MAX_PROPERTY_NAME_LENGTH = 64
 MAX_QUERY_PROPERTIES = 32
@@ -57,31 +56,12 @@ FAN_MODES = [
     "Quiet",
 ]
 
-DUCTED_STATUS_COLUMNS = (
-    "Pow",
-    "Mod",
-    "StTem",
-    "WdSpd",
-    "EnSvSt",
-    "StFahFlg",
-    "ColdMod",
-    "HeatSvStTemMax",
-    "CoolSvStTemMin",
-    "TemUnit",
-    "IndoorType",
-    "OMod",
-    "LowDeHumi",
-    "Quier",
-    "RmType",
-    "RmNum",
-    "VavleAllOn",
-    "CSvStTemMinFlg",
-    "HSvStTemMaxFlg",
-    "AllErr",
-    "InProtocol",
-    "Demand",
-)
+# Each sub-unit needs its own Pow read. Include the room's mode, setpoint
+# and precision together so a separate gateway request is unnecessary.
+MASTER_STATUS_COLUMNS = ("Pow", "Mod", "WdSpd", "Quier", "TemUnit")
+ZONE_STATUS_COLUMNS = ("Pow", "Mod", "StTem", "StFahFlg", "TemUnit")
 
+# Keep core controls available when firmware omits optional columns.
 MASTER_REQUIRED_COLUMNS = frozenset({"Pow", "Mod", "WdSpd", "Quier"})
 ZONE_REQUIRED_COLUMNS = frozenset({"Pow", "StTem"})
 

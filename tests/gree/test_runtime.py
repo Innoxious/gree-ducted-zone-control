@@ -40,10 +40,9 @@ def test_stale_learned_key_recovers_without_commands(
             return {"t": "bindok", "key": "2222222222222222"}
         if client._key == b"1111111111111111":
             raise failure("simulated stale key")
-        return {
-            "cols": ["Pow", "Mod", "WdSpd", "Quier", "StTem"],
-            "dat": [0, 4, 1, 0, 4],
-        }
+        status = {"Pow": 0, "Mod": 4, "WdSpd": 1, "Quier": 0, "StTem": 4}
+        columns = [column for column in inner["cols"] if column in status]
+        return {"cols": columns, "dat": [status[column] for column in columns]}
 
     client._async_request = request
 

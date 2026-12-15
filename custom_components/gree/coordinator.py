@@ -16,9 +16,9 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     COMMAND_VERIFY_DELAY_SECONDS,
-    DUCTED_STATUS_COLUMNS,
     HVAC_MODES,
     MASTER_REQUIRED_COLUMNS,
+    MASTER_STATUS_COLUMNS,
     MAX_QUERY_FAILURES,
     MAX_QUERY_PROPERTIES,
     POLL_GAP_SECONDS,
@@ -28,6 +28,7 @@ from .const import (
     QUERY_TOTAL_TIMEOUT,
     STALE_KEY_FAILURE_POLLS,
     ZONE_REQUIRED_COLUMNS,
+    ZONE_STATUS_COLUMNS,
 )
 from .exceptions import (
     GreeCommandVerificationError,
@@ -377,14 +378,13 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
 
     async def _async_poll_zone_with_retry(self, config: ZoneConfig) -> dict[str, Any]:
         """Poll one zone, retrying only transient communication failures."""
+        if config.master:
+            columns, required = MASTER_STATUS_COLUMNS, MASTER_REQUIRED_COLUMNS
+        else:
+            columns, required = ZONE_STATUS_COLUMNS, ZONE_REQUIRED_COLUMNS
         for attempt in range(POLL_RETRIES + 1):
             try:
-                values = await self.client.async_get_status(
-                    config.zone_id, DUCTED_STATUS_COLUMNS
-                )
-                required = (
-                    MASTER_REQUIRED_COLUMNS if config.master else ZONE_REQUIRED_COLUMNS
-                )
+                values = await self.client.async_get_status(config.zone_id, columns)
                 self.client.require_columns(values, required)
                 return values
             except GreeCommunicationError:

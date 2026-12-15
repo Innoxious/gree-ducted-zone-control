@@ -102,7 +102,7 @@ def test_status_splits_by_count_and_bytes_and_aligns_each_reply(props):
 
     async def request(inner, **kwargs):
         requests.append(inner)
-        assert len(inner["cols"]) <= 22
+        assert len(inner["cols"]) <= 20
         assert len(json.dumps(inner, separators=(",", ":")).encode()) <= 512
         # Return a subset in a different order, including a legitimate zero.
         returned = list(reversed(inner["cols"][::2]))
@@ -116,13 +116,10 @@ def test_status_splits_by_count_and_bytes_and_aligns_each_reply(props):
     assert all(r["t"] == "status" for r in requests)
 
 
-def test_normal_poll_remains_one_request():
-    from staged_gree.const import DUCTED_STATUS_COLUMNS
-
+def test_status_splits_after_twenty_short_columns():
     client = GreeDuctedClient("127.0.0.1", 7000, "001122334455", timeout=1)
-    assert client._status_batches(0, DUCTED_STATUS_COLUMNS) == [
-        list(DUCTED_STATUS_COLUMNS)
-    ]
+    columns = [f"P{i}" for i in range(21)]
+    assert client._status_batches(0, columns) == [columns[:20], columns[20:]]
 
 
 @pytest.mark.parametrize("configured", [True, False])
