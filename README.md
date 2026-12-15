@@ -88,9 +88,11 @@ before replacing it.
 2. Open **Settings → Devices & services → Add integration** and select **Gree
    Ducted Zone Control**. Enter the module IP or hostname. The wizard can
    look up the MAC address or accept it manually.
-3. Select **Add a room** for each room you want to control. Use the zone number
-   shown on the Gree wall controller and give it a name. A Home Assistant
-   temperature sensor is optional. Select **Finish setup** when ready.
+3. Choose the detected rooms you want to control, then name each one. If
+   discovery is unavailable, use **Add a room** and enter the number from the
+   wall controller. A Home Assistant temperature sensor is optional. Mark
+   **Always open** only for rooms designated that way on the panel. Select
+   **Finish setup** when ready.
 4. Verify that **Devices & services** shows one master climate entity and one
    per room you added. The master sets heating, cooling and fan speed. Room
    entities enable their zones and set room target temperatures.
@@ -98,6 +100,27 @@ before replacing it.
 Use the integration’s room controls under **Devices & services** to add or
 edit rooms later. The controller setup form has an **Advanced connection
 settings** section for custom UDP ports and encryption settings.
+
+### Configure room controls
+
+- Set the controller's minimum and maximum room targets during setup or use
+  **Configure** on the existing integration entry. The default is 16–21°C.
+  Choose limits between 16 and 30°C in 0.5°C steps. They apply to all rooms
+  on that controller. Changing limits sends no temperature commands. A target
+  set on the panel outside your limits still appears in Home Assistant.
+- **Always open** prevents closing the room through this integration. You can
+  change it by editing the room. It defaults to off because the protocol
+  doesn't reliably identify protected rooms. Checking it does not open a
+  damper or change the wall panel's configuration.
+- To check the Wi-Fi module firmware, open the master device in Home Assistant.
+  The wizard-based integration reads the version at setup when available.
+  YAML users can query `hid` with the read-only action below.
+- **Turbo** requires the master to be on in Cool or Heat. Other fan settings
+  remain selectable while off. In Dry the controller manages the fan.
+- For a deliberate change to the wall panel's unit, use
+  `gree.set_controller_temperature_unit` on the master. This affects every
+  room. The controller reinterprets the stored values, so check room targets
+  afterwards. Home Assistant can display your preferred unit independently.
 
 ### Move an existing YAML setup to the wizard
 
@@ -152,7 +175,9 @@ Add one entry per configured room zone; only the master uses `master: true`.
 | `name` | No | `Gree Ducted Heatpump Zone` |
 | `port` | No | `7000` |
 | `timeout` | No | `3` seconds |
-| `target_temp_step` | No | `1`; does not change the protocol's whole-degree encoding |
+| `min_temp`, `max_temp` | No | Controller-wide Celsius limits, default `16` and `21`. Set on the master or use matching values across rooms. |
+| `always_open` | No | `false`. Set on a protected room to prevent closing it. |
+| `target_temp_step` | No | Room target adjustment step in Celsius |
 | `temp_sensor` | No | External HA temperature entity |
 | `encryption_version` | No | `1` for ECB, `2` for GCM |
 | `encryption_key` | No | Device-specific 16-byte key; otherwise obtained by binding |
