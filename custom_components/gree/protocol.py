@@ -44,6 +44,14 @@ def master_mode(values: Mapping[str, Any]) -> str | None:
     return None
 
 
+def wifi_firmware_version(hid: object) -> str | None:
+    """Extract only the module image version. The separate ver field differs."""
+    if not isinstance(hid, str):
+        return None
+    match = re.fullmatch(r"[0-9]{12}\+U-W05SAV([0-9]{1,3}\.[0-9]{1,3})\.bin", hid)
+    return match[1] if match else None
+
+
 class _OneShotDatagramProtocol(asyncio.DatagramProtocol):
     """Send one datagram and resolve a future with the first reply."""
 

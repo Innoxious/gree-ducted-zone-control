@@ -29,6 +29,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback, AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -168,7 +169,9 @@ async def async_setup_entry(
 ) -> None:
     """Publish the controller and each room using the same identities as YAML."""
     coordinator = entry.runtime_data
-    async_add_entities([_zone_entity(coordinator, entry.data[CONF_MASTER])])
+    master = _zone_entity(coordinator, entry.data[CONF_MASTER])
+    await master.async_setup_controller_device(entry.entry_id)
+    async_add_entities([master])
     for subentry in entry.subentries.values():
         async_add_entities(
             [_zone_entity(coordinator, subentry.data)],
@@ -236,6 +239,19 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
             self._attr_hvac_modes = [HVACMode.AUTO]
         else:
             self._attr_hvac_modes = [HVACMode.OFF, HVACMode.AUTO]
+
+    async def async_setup_controller_device(self, entry_id: str) -> None:
+        """Cache controller details on the master before HA registers it."""
+        device = DeviceInfo(
+            identifiers={(DOMAIN, entry_id)},
+            name=self._attr_name,
+            manufacturer="Gree",
+            model="Ducted zone controller",
+        )
+        version = await self.coordinator.async_read_firmware_version(self._zone_id)
+        if version is not None:
+            device["sw_version"] = version
+        self._attr_device_info = device
 
     @property
     def available(self) -> bool:

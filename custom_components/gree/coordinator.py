@@ -40,7 +40,9 @@ from .exceptions import (
     GreeProtocolError,
     GreeTimeoutError,
 )
-from .protocol import GreeDuctedClient, master_mode
+from .protocol import GreeDuctedClient, master_mode, wifi_firmware_version
+
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -147,6 +149,16 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
         finally:
             self._refresh_task = None
             self._refresh_running = False
+
+    async def async_read_firmware_version(self, master_zone_id: int) -> str | None:
+        """Read optional module metadata once at setup, outside zone polling."""
+        try:
+            async with asyncio.timeout(QUERY_REQUEST_TIMEOUT), self._request_lock:
+                self._check_running()
+                values = await self.client.async_get_status(master_zone_id, ["hid"])
+        except (GreeError, TimeoutError):
+            return None
+        return wifi_firmware_version(values.get("hid"))
 
     async def async_validate_room(self, zone_id: int) -> None:
         """Check a proposed room using the active controller's request lock."""

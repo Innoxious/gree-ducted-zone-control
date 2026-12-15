@@ -19,7 +19,7 @@ from homeassistant import bootstrap, config_entries, data_entry_flow, loader
 from homeassistant.components.climate import ClimateEntityFeature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import entity_registry
+from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.setup import async_setup_component
 
 from custom_components.gree.const import FAN_MODES, GENERIC_ECB_KEY
@@ -38,6 +38,7 @@ class SimulatedController(asyncio.DatagramProtocol):
     def connection_made(self, transport):
         self.transport = transport
         self.commands = 0
+        self.firmware_reads = 0
 
     def datagram_received(self, payload, address):
         request = json.loads(payload)
@@ -55,6 +56,10 @@ class SimulatedController(asyncio.DatagramProtocol):
             elif message["t"] == "status":
                 zone = int(message["mac"][-2:])
                 status = MASTER if zone == 0 else ROOM if zone in (1, 2) else {}
+                if "hid" in message["cols"]:
+                    self.firmware_reads += 1
+                    if zone == 0 and self.firmware_reads == 1:
+                        status = {**status, "hid": "000000000000+U-W05SAV1.27.bin"}
                 columns = [column for column in message["cols"] if column in status]
                 response = {"t": "dat", "r": 200, "cols": columns,
                             "dat": [status[column] for column in columns]}
@@ -212,7 +217,9 @@ async def check_always_open(hass, entity_id):
         raise AssertionError(f"Always-open room accepted {action}")
 
 
-async def new_controller(hass, port):
+
+
+async def new_controller(hass, port, controller):
     flow = await setup_flow(hass)
     assert flow["step_id"] == "connect", flow
     result = await hass.config_entries.flow.async_configure(
@@ -245,6 +252,11 @@ async def new_controller(hass, port):
     assert hass.states.get("climate.first_room").attributes["temperature"] == 20
     assert entry.unique_id == MAC and len(entry.subentries) == 2
     assert hass.services.has_service("gree", "get_prop_values")
+    master = entity_registry.async_get(hass).async_get("climate.gree_zone_controller")
+    device = device_registry.async_get(hass).async_get(master.device_id)
+    assert device.identifiers == {("gree", entry.entry_id)}
+    assert device.sw_version == "1.27" and controller.firmware_reads == 1
+    assert device.serial_number is None and not device.connections
 
     await check_auto_mode(hass, entry.runtime_data)
     await check_dry_mode(hass, entry.runtime_data)
@@ -269,9 +281,18 @@ async def new_controller(hass, port):
     assert zone.data["temp_sensor"] == "sensor.example"
     assert "off" in hass.states.get("climate.first_room").attributes["hvac_modes"]
 
+
+    # The simulated module omitted hid on reload. Keep the last known version.
+    assert device_registry.async_get(hass).async_get(device.id).sw_version == "1.27"
+
     other_zone = next(subentry for subentry in entry.subentries.values() if subentry.unique_id == "2")
+    previous_coordinator = entry.runtime_data
     hass.config_entries.async_remove_subentry(entry, other_zone.subentry_id)
     await wait_for(lambda: hass.states.get("climate.second_room") is None)
+    await wait_for(
+        lambda: entry.state is config_entries.ConfigEntryState.LOADED
+        and entry.runtime_data is not previous_coordinator
+    )
     add = await subentries.async_init((entry.entry_id, "zone"), context={"source": "user"})
     result = await subentries.async_configure(
         add["flow_id"], {"zone_id": 2, "name": "Second room", "always_open": True}
@@ -339,7 +360,7 @@ async def main():
         async with running_hass(directory, configuration) as hass:
             if scenario == "wizard":
                 assert await async_setup_component(hass, "gree", {})
-                await new_controller(hass, port)
+                await new_controller(hass, port, controller)
             elif scenario == "import":
                 entry_id = await stage_import(hass)
                 (directory / "controller_entry").write_text(entry_id)
