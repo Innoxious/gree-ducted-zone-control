@@ -28,7 +28,10 @@ units and lists these model numbers. [Gree Zone Control System brochure](https:/
 The tested Wi-Fi module reports **V1.2.1** in `ver`. Its `hid` image name
 `U-W05SAV1.27.bin` identifies the installed firmware as **1.27**. Prior live tests
 confirmed master power, operating mode, fan speed, zone power and whole-degree
-setpoints. The new 3.4.0 controls still need physical verification. The model numbers above identify the zoning equipment. Check the
+setpoints. Live 3.4.0 checks also confirmed room discovery, the always-open
+zone name, Save limits and [Turbo readback](docs/protocol.md). Physical
+Fahrenheit writes remain unverified. The model numbers above identify the
+zoning equipment. Check the
 rating labels for the separate indoor and outdoor heat pump model numbers.
 Compatibility may vary with the Wi-Fi module and firmware.
 
