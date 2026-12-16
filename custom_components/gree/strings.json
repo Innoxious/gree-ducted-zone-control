@@ -35,8 +35,7 @@
         "title": "Set up Gree Ducted Zone Control",
         "menu_options": {
           "connect": "Connect a new controller",
-          "import_yaml": "Import existing YAML",
-          "preview": "Preview room discovery"
+          "import_yaml": "Import existing YAML"
         }
       },
       "connect": {
@@ -70,9 +69,10 @@
       },
       "select_rooms": {
         "title": "Choose room zones",
-        "description": "Select the zones you want to set up. You’ll name each one next. Leave all zones unchecked to add rooms manually or set up just the controller.",
+        "description": "{open_zone}\n\nChoose any listed rooms you want to set up. You can also continue to add rooms manually or set up just the controller.",
         "data": {
-          "zones": "Zones found on this controller"
+          "zones": "Zones found on this controller",
+          "open_zone_name": "Always-open zone name (optional)"
         }
       },
       "name_room": {
@@ -120,13 +120,6 @@
       "confirm_import": {
         "title": "Review YAML import",
         "description": "The wizard will copy the master and {count} rooms. Your YAML stays active until you remove only this controller’s Gree entries from your YAML and restart Home Assistant. Home Assistant will then load the saved configuration."
-      },
-      "preview": {
-        "title": "Preview room discovery",
-        "description": "Try the setup wizard on an existing controller. Select and name rooms to check discovery. Nothing will be saved or changed.",
-        "data": {
-          "controller": "Controller"
-        }
       }
     },
     "error": {
@@ -147,20 +140,18 @@
       "use_yaml_import": "This controller already runs from YAML. Start setup again and choose Import existing YAML.",
       "invalid_yaml": "The YAML needs one master and a different zone number for each room.",
       "inconsistent_yaml": "Every zone on this controller must use the same address, port, timeout and encryption settings before it can be imported.",
-      "invalid_yaml_limits": "Use one consistent set of room limits for this controller. Choose limits from 16 to 30°C in 0.5°C steps. The minimum must be lower than the maximum.",
-      "preview_complete": "Preview complete. Your controller and rooms are unchanged.",
-      "preview_empty": "The controller returned no room numbers. Your setup is unchanged.",
-      "preview_unavailable": "Could not discover rooms. Check that the controller is online and try again."
+      "invalid_yaml_limits": "Use one consistent set of room limits for this controller. Choose limits from 16 to 30°C in 0.5°C steps. The minimum must be lower than the maximum."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Room target temperatures",
+        "title": "Room settings",
         "description": "Set the range Home Assistant can request for all rooms on this controller. Changing it leaves existing temperatures unchanged.",
         "data": {
           "min_temp": "Minimum room target",
-          "max_temp": "Maximum room target"
+          "max_temp": "Maximum room target",
+          "open_zone_name": "Always-open zone name (optional)"
         }
       }
     },
@@ -180,25 +171,43 @@
           "data": {
             "zone_id": "Zone number",
             "name": "Room name",
-            "temp_sensor": "Temperature sensor",
-            "always_open": "Always open"
+            "temp_sensor": "Temperature sensor"
           },
           "data_description": {
             "zone_id": "Use the zone number shown on your Gree wall controller.",
-            "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature.",
-            "always_open": "Select this if the Gree wall controller marks this room as always open. Home Assistant will block attempts to turn it off and keep temperature control available."
+            "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature."
+          },
+          "sections": {
+            "advanced": {
+              "name": "Advanced settings",
+              "data": {
+                "always_open": "Always open (manual protection)"
+              },
+              "data_description": {
+                "always_open": "Use this fallback if detection is unavailable. Clearing it leaves automatic panel protection in place."
+              }
+            }
           }
         },
         "reconfigure": {
           "title": "Edit room",
           "data": {
             "name": "Room name",
-            "temp_sensor": "Temperature sensor",
-            "always_open": "Always open"
+            "temp_sensor": "Temperature sensor"
           },
           "data_description": {
-            "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature.",
-            "always_open": "Select this if the Gree wall controller marks this room as always open. Home Assistant will block attempts to turn it off and keep temperature control available."
+            "temp_sensor": "Optional Home Assistant sensor for this room’s measured temperature."
+          },
+          "sections": {
+            "advanced": {
+              "name": "Advanced settings",
+              "data": {
+                "always_open": "Always open (manual protection)"
+              },
+              "data_description": {
+                "always_open": "Use this fallback if detection is unavailable. Clearing it leaves automatic panel protection in place."
+              }
+            }
           }
         }
       },
@@ -219,6 +228,31 @@
     },
     "other_gree_entry": {
       "message": "This entry was created by another Gree integration. This ducted integration needs its own setup."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "always_open_zone": {
+        "name": "Always-open zone"
+      }
+    },
+    "binary_sensor": {
+      "problem": {
+        "name": "Controller fault"
+      }
+    },
+    "switch": {
+      "energy_saving": {
+        "name": "Energy saving"
+      }
+    },
+    "number": {
+      "energy_saving_heat_max": {
+        "name": "Energy saving heating ceiling"
+      },
+      "energy_saving_cool_min": {
+        "name": "Energy saving cooling floor"
+      }
     }
   }
 }

@@ -22,11 +22,18 @@ The observations below combine that research with GREE+ plugin analysis.
 The matching image adds confidence but does not verify every installation.
 
 - A legacy `subDev` request returns a `subList` containing the master and
-  configured rooms. A room being present or having `Pow=1` does not establish
+  addressable rooms. A room being present or having `Pow=1` does not establish
   that it must remain enabled. Valve flags are insufficient evidence too.
+- The panel designation `VavleAllOn` can identify a zone without a room
+  controller in `subList`. Read it as an optional field on each address.
+  Accept integer IDs 1–9 and match the entire zone number. The encoding of
+  larger IDs, multiple designations and a disabled setting remains unverified.
+  A missing field does not clear previous protection during the session.
 - The `name` property identifies the gateway. For room names, discovery
-  reads `RmType`, `RmNum`, `IntProVer`, `MainConProVer` and `SubConProVer`
-  together per room, within a shared five-second budget. See the
+  reads `VavleAllOn` with `RmType`, `RmNum`, `IntProVer`, `MainConProVer` and `SubConProVer`
+  together per listed room, within a shared five-second budget. For an unlisted
+  always-open outlet, a separate read at its address has a three-second budget.
+  A valid name does not add the outlet to the list of controllable rooms. See the
   [GREE+ preset rules and additional plugin findings](gree-plus.md).
 - Master `Mod` codes are 1 Cool, 2 Heat, 3 Dry, 4 Fan and 5 Auto. Power is
   separate. The Home Assistant room mode Auto means enabled. It does not send
@@ -38,8 +45,36 @@ The matching image adds confidence but does not verify every installation.
   Omitting the flag on a write can leave a previous bit set.
 - Changing the master mode over Wi-Fi does not require restoring room targets.
   This integration keeps no per-mode history and issues no restore writes.
-- Turbo (speed 6) is for Cool and Heat. Dry has additional fan restrictions
-  described below.
+- Turbo (`WdSpd=6`, `Quier=0`) remained set through five seconds in Cool
+  and Heat and through 23 seconds in Auto and Fan Only. In Dry the first
+  read returned speed 6, then the controller reverted to Low within five
+  seconds. These observations verify Wi-Fi readback only.
+
+## Master limits and status
+
+The [LE60-13/GH manual](https://greeac.co.nz/storage/Downloads/ZoneControl/GreeNZ-Zone-Controller-Manual-0723.pdf#page=10)
+describes Save, Holiday and low-temperature Dry. See the
+[GREE+ findings](gree-plus.md#controls-and-diagnostics) for the property names.
+Each Save action reads the master under the command lock, writes only the
+requested field, then verifies both offsets, both flags, the unit and Save.
+The command is never replayed. A master Auto request checks `EnSvSt` under
+the command lock. If Save is active, the request fails before sending a
+command. This follows the GREE+ mode list. Live Auto tests used Save off.
+A room write rechecks the operating mode and
+active limit before sending the encoded target. A missing active limit or
+a conflict with the configured range prevents a write.
+
+The controller returned all 17 requested master properties together. A live
+single-field heating ceiling change with Save off was read back and reversed.
+All 17 values matched the original snapshot after restoration. The operator
+also confirmed that the wall panel enforces active Save limits. Active special
+modes and Fahrenheit writes were checked against documentation, app code or
+simulations only. Routine polls now omit the unused DRED field.
+
+Quiet is offered in powered Auto, Cool and Heat. Holiday and I-Demand block
+explicit fan changes. The GREE+ room plugin only locks I-Demand temperature
+changes below indoor protocol 21. The integration follows this check and does
+not assume a fixed target on newer controllers.
 
 ## Fan control in Dry mode
 
@@ -152,7 +187,7 @@ again. Explicit keys are retained; a failed control command is never replayed.
 Overlapping interval refreshes are skipped while one refresh is already pending.
 
 In 3.1.0 the bounds were 22 columns and 512 bytes of inner JSON. Version 3.4.0
-reduces the cap to 20 columns and requests just five per routine read.
+reduces the cap to 20 columns and requests 16 master fields and six per room.
 The manual action uses a single candidate plus the known `Pow` response check.
 An empty reply is a query error rather than proof of absent hardware. Diagnostic
 queries share the coordinator lock and yield between candidates; they never

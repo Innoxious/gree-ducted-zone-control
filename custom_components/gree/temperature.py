@@ -31,7 +31,7 @@ def decode_setpoint(values: Mapping[str, Any]) -> float | None:
         return None
 
     # The bit selects the integer °F below or above this whole °C value.
-    # Switching units can leave a Celsius pair at the lower endpoint (0/0).
+    # Accept either flag for 61°F and for exact whole-degree conversions.
     exact = whole * 9 / 5 + 32
     fahrenheit = ceil(exact) if bit else floor(exact)
     return (max(61, fahrenheit) - 32) * 5 / 9
@@ -50,7 +50,9 @@ def encode_setpoint(celsius: float, current: Mapping[str, Any]) -> dict[str, int
         fahrenheit = round(celsius * 9 / 5 + 32)
         represented = (fahrenheit - 32) * 5 / 9
         whole = round(represented)
-        bit = int(represented >= whole)
+        # GREE+ 5001 TempDataFRec sets the flag only for the higher of
+        # two °F choices. At 16°C the only available choice is 61°F.
+        bit = int(whole > SETPOINT_OFFSET_C and represented > whole)
     else:
         whole, bit = divmod(round(celsius * 2), 2)
     return {"StTem": whole - SETPOINT_OFFSET_C, "StFahFlg": bit}

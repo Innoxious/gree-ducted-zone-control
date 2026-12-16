@@ -38,8 +38,14 @@ def test_one_small_request_per_configured_address(coordinator, runtime_modules):
         assert inner["t"] == "status"
         requests.append(inner["mac"])
         state = states[int(inner["mac"][-2:])]
-        assert set(inner["cols"]) == state.keys()
-        columns = list(reversed(inner["cols"]))
+        expected = state.keys() | {"VavleAllOn"}
+        if inner["mac"].endswith("00"):
+            expected.update({
+                "EnSvSt", "HeatSvStTemMax", "CoolSvStTemMin", "CSvStTemMinFlg",
+                "HSvStTemMaxFlg", "AllErr", "OMod", "LowDeHumi", "Demand", "InProtocol",
+            })
+        assert set(inner["cols"]) == expected
+        columns = list(reversed(state))
         return {"cols": columns, "dat": [state[name] for name in columns]}
 
     coordinator.client._async_request = request
@@ -92,7 +98,7 @@ def test_room_command_reads_precision_from_the_same_room(coordinator):
     before, command, after = [call.args[0] for call in request.await_args_list]
     assert before == after
     assert before["t"] == "status"
-    assert set(before["cols"]) == set(columns)
+    assert set(before["cols"]) == set(columns) | {"VavleAllOn"}
     assert command["t"] == "cmd"
     assert command["sub"] == before["mac"] == f"{coordinator.client.mac}02"
     assert coordinator.zone_snapshot(2).values["StFahFlg"] == 1

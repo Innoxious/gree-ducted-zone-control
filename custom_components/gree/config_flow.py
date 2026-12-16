@@ -21,6 +21,8 @@ from .const import (
     CONF_MASTER,
     CONF_MAX_TEMP,
     CONF_MIN_TEMP,
+    CONF_OPEN_ZONE_ID,
+    CONF_OPEN_ZONE_NAME,
     CONF_TEMP_SENSOR,
     CONF_ZONE_ID,
     DATA_YAML_CONTROLLERS,
@@ -87,12 +89,12 @@ ROOM_FIELDS = vol.Schema(
         ),
     }
 )
-ROOM_SCHEMA = ROOM_FIELDS.extend(
+NUMBERED_ROOM = ROOM_FIELDS.extend(
     {
         vol.Required(CONF_ZONE_ID): vol.All(vol.Coerce(int), vol.Range(min=1, max=99)),
-        vol.Optional(CONF_ALWAYS_OPEN, default=False): bool,
     }
 )
+ROOM_SCHEMA = NUMBERED_ROOM.extend({vol.Optional(CONF_ALWAYS_OPEN, default=False): bool})
 
 
 def _room_error(data: Mapping[str, Any], occupied: set[int]) -> dict[str, str]:
@@ -124,7 +126,8 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._rooms: list[config_entries.ConfigSubentryData] = []
         self._pending_rooms: list[int] = []
         self._room_names: dict[int, str | None] = {}
-        self._preview_entry = None
+        self._open_zone: int | None = None
+        self._open_name: str | None = None
 
     @property
     def _yaml_controllers(self) -> dict[str, list[dict[str, Any]]]:
@@ -135,32 +138,9 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         choices = ["connect"]
         if self._yaml_controllers:
             choices.append("import_yaml")
-        if self._loaded_controllers():
-            choices.append("preview")
         if len(choices) > 1:
             return self.async_show_menu(step_id="user", menu_options=choices)
         return await self.async_step_connect()
-
-    def _loaded_controllers(self):
-        return {
-            entry.entry_id: entry for entry in self._async_current_entries()
-            if entry.data.get(CONF_DUCTED)
-            and entry.state is config_entries.ConfigEntryState.LOADED
-        }
-
-    async def async_step_preview(self, user_input=None):
-        """Try discovery and naming without creating a duplicate or editing rooms."""
-        entries = self._loaded_controllers()
-        if user_input is None:
-            choices = {key: entry.title for key, entry in entries.items()}
-            return self.async_show_form(
-                step_id="preview",
-                data_schema=vol.Schema({vol.Required("controller"): vol.In(choices)}),
-            )
-        self._preview_entry = entries.get(user_input["controller"])
-        if self._preview_entry is None:
-            return self.async_abort(reason="preview_unavailable")
-        return await self.async_step_select_rooms()
 
     async def async_step_connect(self, user_input=None):
         """Find and check the controller at the selected address."""
@@ -229,6 +209,7 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_select_rooms(self, user_input=None):
         """Offer only room numbers reported by the connected controller."""
         if user_input is not None:
+            self._open_name = user_input.get(CONF_OPEN_ZONE_NAME, "").strip()
             selected = user_input.get("zones", [])
             self._pending_rooms = [
                 zone for zone in self._pending_rooms if str(zone) in selected
@@ -238,26 +219,47 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_rooms()
 
         try:
-            source = self._preview_entry.runtime_data if self._preview_entry else self._client
+            source = self._client
             assert source is not None
-            self._room_names = await source.async_discover_room_names()
+            self._room_names, designations = await source.async_discover_room_names()
+            self._open_zone = next(iter(designations)) if len(designations) == 1 else None
             self._pending_rooms = list(self._room_names)
         except GreeError:
-            if self._preview_entry is not None:
-                return self.async_abort(reason="preview_unavailable")
             # Some controllers support status reads but not subDev.
             return await self.async_step_rooms()
-        if not self._pending_rooms:
-            if self._preview_entry is not None:
-                return self.async_abort(reason="preview_empty")
+        if not self._pending_rooms and self._open_zone is None:
             return await self.async_step_rooms()
         options = {
             str(zone): f"Zone {zone} · {name}" if name else f"Zone {zone}"
             for zone, name in self._room_names.items()
         }
+        fields = {}
+        if options:
+            fields[vol.Optional("zones", default=list(options))] = cv.multi_select(options)
+        if self._open_zone is not None:
+            label = options.get(str(self._open_zone))
+            if label:
+                notice = f"{label} is always open. Home Assistant will block closing it."
+            else:
+                name = await source.async_read_open_zone_name(self._open_zone)
+                label = f"Zone {self._open_zone}"
+                if name:
+                    label += f" · {name}"
+                else:
+                    fields[vol.Optional(CONF_OPEN_ZONE_NAME)] = cv.string
+                notice = (
+                    f"The panel marks {label} as always open. "
+                    "No room controller was discovered for it. Only the master diagnostic "
+                    "sensor will show this zone."
+                )
+        elif designations:
+            notice = "Open zone readings disagree. Check the panel and mark protected rooms manually."
+        else:
+            notice = "No open zone detected. You can mark protected rooms manually."
         return self.async_show_form(
             step_id="select_rooms",
-            data_schema=vol.Schema({vol.Optional("zones"): cv.multi_select(options)}),
+            description_placeholders={"open_zone": notice},
+            data_schema=vol.Schema(fields),
         )
 
     async def async_step_name_room(self, user_input=None):
@@ -273,14 +275,14 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if self._pending_rooms:
                     return await self.async_step_name_room()
                 return await self.async_step_rooms()
+        fields = {vol.Optional("skip", default=False): bool}
+        if self._open_zone is None:
+            fields[vol.Optional(CONF_ALWAYS_OPEN, default=False)] = bool
         return self.async_show_form(
             step_id="name_room",
             description_placeholders={"zone_id": str(zone_id)},
             data_schema=self.add_suggested_values_to_schema(
-                ROOM_FIELDS.extend({
-                    vol.Optional(CONF_ALWAYS_OPEN, default=False): bool,
-                    vol.Optional("skip", default=False): bool,
-                }),
+                ROOM_FIELDS.extend(fields),
                 user_input or {CONF_NAME: self._room_names[zone_id] or f"Zone {zone_id}"},
             ),
             errors=errors,
@@ -288,8 +290,6 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_rooms(self, user_input=None):
         """Let the installer add rooms individually or finish setup."""
-        if self._preview_entry is not None:
-            return self.async_abort(reason="preview_complete")
         return self.async_show_menu(
             step_id="rooms",
             menu_options=["add_room", "finish"],
@@ -305,7 +305,9 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return await self.async_step_rooms()
         return self.async_show_form(
             step_id="add_room",
-            data_schema=self.add_suggested_values_to_schema(ROOM_SCHEMA, user_input or {}),
+            data_schema=self.add_suggested_values_to_schema(
+                NUMBERED_ROOM if self._open_zone else ROOM_SCHEMA, user_input or {}
+            ),
             errors=errors,
         )
 
@@ -315,13 +317,8 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if errors:
             return errors
         try:
-            if self._preview_entry is not None:
-                if self._preview_entry.state is not config_entries.ConfigEntryState.LOADED:
-                    return {"base": "invalid_room"}
-                await self._preview_entry.runtime_data.async_validate_room(data[CONF_ZONE_ID])
-            else:
-                assert self._client is not None
-                await self._client.async_validate_zone(data[CONF_ZONE_ID], master=False)
+            assert self._client is not None
+            await self._client.async_validate_zone(data[CONF_ZONE_ID], master=False)
         except GreeError:
             return {"base": "invalid_room"}
         self._rooms.append(_zone_subentry({**data, CONF_NAME: data[CONF_NAME].strip()}))
@@ -329,10 +326,13 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_finish(self, user_input=None):
         """Save the controller only after its setup is complete."""
+        options = dict(self._limits)
+        if self._open_zone and self._open_name:
+            options.update({CONF_OPEN_ZONE_ID: self._open_zone, CONF_OPEN_ZONE_NAME: self._open_name})
         return self.async_create_entry(
             title=self._controller[CONF_MASTER][CONF_NAME],
             data=self._controller,
-            options=self._limits,
+            options=options,
             subentries=self._rooms,
         )
 
@@ -398,13 +398,13 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @classmethod
     @callback
     def async_supports_options_flow(cls, config_entry):
-        """Only offer room limits for ducted controllers."""
+        """Only offer settings for ducted controllers."""
         return bool(config_entry.data.get(CONF_DUCTED))
 
     @staticmethod
     @callback
     def async_get_options_flow(config_entry):
-        """Allow editing an existing controller's room target limits."""
+        """Edit room target limits and the open zone label."""
         return GreeOptionsFlow()
 
     @classmethod
@@ -415,10 +415,25 @@ class GreeDuctedConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class GreeOptionsFlow(config_entries.OptionsFlow):
-    """Edit all room limits together and let the entry listener reload the rooms."""
+    """Edit controller-wide settings and reload through the entry listener."""
 
     async def async_step_init(self, user_input=None):
-        options = self.config_entry.options
+        options = dict(self.config_entry.options)
+        fields = _limit_fields(options)
+        zone = (
+            self.config_entry.runtime_data.open_zone
+            if self.config_entry.state is config_entries.ConfigEntryState.LOADED else None
+        )
+        allow_name = (
+            zone is not None
+            and not self.config_entry.runtime_data.open_zone_name
+            and all(room.data[CONF_ZONE_ID] != zone for room in self.config_entry.subentries.values())
+        )
+        if allow_name:
+            fields[vol.Optional(CONF_OPEN_ZONE_NAME)] = cv.string
+            if options.get(CONF_OPEN_ZONE_ID) != zone:
+                options.pop(CONF_OPEN_ZONE_NAME, None)
+                options.pop(CONF_OPEN_ZONE_ID, None)
         errors = {}
         if user_input is not None:
             try:
@@ -426,14 +441,30 @@ class GreeOptionsFlow(config_entries.OptionsFlow):
             except ValueError:
                 errors["base"] = "invalid_limits"
             else:
+                if allow_name:
+                    name = user_input.get(CONF_OPEN_ZONE_NAME, "").strip()
+                    options.pop(CONF_OPEN_ZONE_NAME, None)
+                    options.pop(CONF_OPEN_ZONE_ID, None)
+                    if name:
+                        options.update({CONF_OPEN_ZONE_ID: zone, CONF_OPEN_ZONE_NAME: name})
                 return self.async_create_entry(data={**options, **limits}, title="")
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                vol.Schema(_limit_fields(options)), user_input or {}
+                vol.Schema(fields), user_input or options
             ),
             errors=errors,
         )
+
+
+def _manual_protection(schema: vol.Schema, enabled: bool = False) -> vol.Schema:
+    """Keep manual protection in advanced settings after setup."""
+    return schema.extend({
+        vol.Optional("advanced"): section(
+            vol.Schema({vol.Optional(CONF_ALWAYS_OPEN, default=enabled): bool}),
+            {"collapsed": not enabled},
+        )
+    })
 
 
 class GreeRoomFlow(config_entries.ConfigSubentryFlow):
@@ -459,14 +490,18 @@ class GreeRoomFlow(config_entries.ConfigSubentryFlow):
                            for zone in entry.subentries.values()):
                         errors[CONF_ZONE_ID] = "duplicate_zone"
                     else:
+                        data = {**user_input, CONF_NAME: user_input[CONF_NAME].strip()}
+                        data.update(data.pop("advanced", {}))
                         return self.async_create_entry(
-                            title=user_input[CONF_NAME].strip(),
-                            data={**user_input, CONF_NAME: user_input[CONF_NAME].strip()},
+                            title=data[CONF_NAME],
+                            data=data,
                             unique_id=str(user_input[CONF_ZONE_ID]),
                         )
         return self.async_show_form(
             step_id="user",
-            data_schema=self.add_suggested_values_to_schema(ROOM_SCHEMA, user_input or {}),
+            data_schema=self.add_suggested_values_to_schema(
+                _manual_protection(NUMBERED_ROOM), user_input or {}
+            ),
             errors=errors,
         )
 
@@ -478,8 +513,7 @@ class GreeRoomFlow(config_entries.ConfigSubentryFlow):
             errors = _room_error(user_input, set())
             if not errors:
                 data = {**subentry.data, CONF_NAME: user_input[CONF_NAME].strip()}
-                if CONF_ALWAYS_OPEN in user_input:
-                    data[CONF_ALWAYS_OPEN] = user_input[CONF_ALWAYS_OPEN]
+                data.update(user_input.get("advanced", {}))
                 data.pop(CONF_TEMP_SENSOR, None)
                 if CONF_TEMP_SENSOR in user_input:
                     data[CONF_TEMP_SENSOR] = user_input[CONF_TEMP_SENSOR]
@@ -488,7 +522,7 @@ class GreeRoomFlow(config_entries.ConfigSubentryFlow):
                 )
         # A name-only edit must not clear existing protection.
         always_open = subentry.data.get(CONF_ALWAYS_OPEN, False)
-        schema = ROOM_FIELDS.extend({vol.Optional(CONF_ALWAYS_OPEN, default=always_open): bool})
+        schema = _manual_protection(ROOM_FIELDS, always_open)
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=self.add_suggested_values_to_schema(

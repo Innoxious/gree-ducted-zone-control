@@ -1,4 +1,4 @@
-"""Always-open protection applies only to explicitly marked rooms."""
+"""Always-open protection applies to panel designations and manually marked rooms."""
 
 import asyncio
 from types import SimpleNamespace
@@ -66,7 +66,7 @@ def test_protected_room_setpoint_uses_single_verified_write(
     ("zone_id", "current"),
     [
         (0, {"Pow": 1, "Mod": 4, "WdSpd": 1, "Quier": 0}),
-        (1, {**ROOM, "VavleAllOn": 1, "RmType": 1, "RmNum": 0}),
+        (1, {**ROOM, "VavleAllOn": 7, "RmType": 1, "RmNum": 0}),
     ],
 )
 def test_master_and_unmarked_first_room_can_turn_off(coordinator, zone_id, current):
@@ -110,3 +110,59 @@ def test_reload_during_pre_write_read_cancels_pending_close(coordinator):
 
     asyncio.run(run())
     coordinator.client.async_set_options.assert_not_awaited()
+
+
+@pytest.mark.parametrize("raw", [None, 0, -1, 10, 11, 255, True, "1", 1.0, []])
+def test_ambiguous_designations_are_not_room_ids(raw):
+    assert protocol.open_zone_id({"VavleAllOn": raw}) is None
+
+
+def test_new_designation_blocks_close_during_command(coordinator):
+    coordinator.client.async_get_status.return_value = {**ROOM, "VavleAllOn": 1}
+    with pytest.raises(exceptions.GreeProtocolError, match="always-open"):
+        asyncio.run(coordinator.async_set_zone_options(1, {"Pow": 0}))
+    assert coordinator.open_zone == 1
+    coordinator.client.async_set_options.assert_not_awaited()
+
+
+def test_designation_changes_and_conflicts(coordinator, runtime_modules, monkeypatch):
+    module, _, _ = runtime_modules
+    monkeypatch.setattr(module, "POLL_GAP_SECONDS", 0)
+    client = coordinator.client
+    client.async_ensure_bound = AsyncMock()
+    client.async_discover_rooms = AsyncMock(return_value=[1, 2])
+    client.async_read_open_zone_name = AsyncMock(side_effect=["Hall_1", "Kitchen_1", None])
+
+    async def poll(*zones):
+        client.async_get_status.side_effect = [
+            {**values, "VavleAllOn": zone}
+            for values, zone in zip((MASTER, ROOM, ROOM), zones, strict=True)
+        ]
+        await coordinator._async_interval_refresh(None)
+
+    async def run():
+        await poll(7, 7, 7)
+        assert coordinator.open_zone == 7
+        assert coordinator.open_zone_name == "Hall_1"
+        assert coordinator.discovered_rooms == {1, 2}
+        assert set(coordinator.data) == {0, 1, 2}
+        assert not coordinator.zone_always_open(1)
+        await poll(1, 1, 1)
+        assert coordinator.open_zone_name == "Kitchen_1"
+        assert coordinator.zone_always_open(1)
+        assert coordinator.zone_always_open(2)
+        assert not coordinator.zone_always_open(0)
+        await poll(None, None, None)
+        assert coordinator.open_zone_name is None
+        assert coordinator.open_zone is None
+        assert coordinator.zone_always_open(1)
+        await poll(7, 1, 7)
+        assert coordinator.open_zone is None
+        assert coordinator.zone_always_open(1)
+        await poll(7, 7, 7)
+        assert not coordinator.zone_always_open(1)
+        assert coordinator.zone_always_open(2)
+
+    asyncio.run(run())
+    client.async_discover_rooms.assert_awaited_once()
+    client.async_set_options.assert_not_awaited()

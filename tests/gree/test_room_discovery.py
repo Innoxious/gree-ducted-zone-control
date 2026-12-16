@@ -88,12 +88,14 @@ def test_optional_name_reads_preserve_room_selection(monkeypatch):
     client = client_with_reply({})
     client.async_discover_rooms = AsyncMock(return_value=[1, 2, 3])
     client.async_get_status = AsyncMock(
-        side_effect=[exceptions.GreeTimeoutError(), {}, {"RmType": 6, "RmNum": 2, "SubConProVer": 2}]
+        side_effect=[{"VavleAllOn": 7}, exceptions.GreeTimeoutError(), {}, {"RmType": 6, "RmNum": 2, "SubConProVer": 2}]
     )
     monkeypatch.setattr(protocol, "POLL_GAP_SECONDS", 0)
-    assert asyncio.run(client.async_discover_room_names()) == {1: None, 2: None, 3: "Office_3"}
+    assert asyncio.run(client.async_discover_room_names()) == (
+        {1: None, 2: None, 3: "Office_3"}, {7}
+    )
     client.async_get_status.assert_has_awaits(
-        [call(zone, ("RmType", "RmNum", "IntProVer", "MainConProVer", "SubConProVer")) for zone in (1, 2, 3)]
+        [call(0, ["Pow", "VavleAllOn"]), *[call(zone, protocol.ROOM_NAME_COLUMNS) for zone in (1, 2, 3)]]
     )
 
 
@@ -127,3 +129,35 @@ def test_legacy_unknown_and_generic_room_names():
     assert protocol.room_name(2, {"RmNum": 0}) is None
     for bad in (False, "2", -1, None, []):
         assert protocol.room_name(1, {"RmType": 3, "RmNum": 0, "IntProVer": bad}) is None
+
+
+def test_designation_survives_unsupported_subdevice_discovery():
+    client = client_with_reply({})
+    client.async_discover_rooms = AsyncMock(side_effect=exceptions.GreeTimeoutError())
+    client.async_get_status = AsyncMock(return_value={"Pow": 1, "VavleAllOn": 6})
+    assert asyncio.run(client.async_discover_room_names()) == ({}, {6})
+
+
+def test_conflicting_designations_are_preserved_for_manual_review(monkeypatch):
+    client = client_with_reply({})
+    client.async_discover_rooms = AsyncMock(return_value=[1])
+    client.async_get_status = AsyncMock(side_effect=[{"VavleAllOn": 6}, {"VavleAllOn": 1}])
+    monkeypatch.setattr(protocol, "POLL_GAP_SECONDS", 0)
+    assert asyncio.run(client.async_discover_room_names()) == ({1: None}, {1, 6})
+
+
+@pytest.mark.parametrize(
+    "reply,expected",
+    [
+        ({"VavleAllOn": 7, "RmType": 4, "RmNum": 0, "IntProVer": 2}, "Kitchen_1"),
+        ({"VavleAllOn": 2, "RmType": 4, "RmNum": 0, "IntProVer": 2}, None),
+        ({"VavleAllOn": 7}, None),
+        (exceptions.GreeTimeoutError(), None),
+    ],
+)
+def test_passive_zone_name_uses_only_designated_address(reply, expected):
+    client = client_with_reply({})
+    client.async_get_status = AsyncMock(side_effect=[reply])
+    assert asyncio.run(client.async_read_open_zone_name(7)) == expected
+    client.async_get_status.assert_awaited_once_with(7, protocol.ROOM_NAME_COLUMNS)
+    client._async_request.assert_not_awaited()

@@ -28,7 +28,7 @@ MAC = "001122334455"
 SESSION_KEY = b"test fixture key"
 MASTER = {"Pow": 1, "Mod": 4, "WdSpd": 1, "Quier": 0}
 ROOM = {"Pow": 1, "StTem": 4, "StFahFlg": 0, "TemUnit": 0}
-SOURCE = Path("/src/custom_components/gree")
+SOURCE = Path(__file__).resolve().parents[2] / "custom_components/gree"
 TCP_HOST = "127.0.0.1"
 
 
@@ -41,6 +41,7 @@ class SimulatedController(asyncio.DatagramProtocol):
         self.firmware_reads = 0
         self.discoveries = 0
         self.supports_discovery = False
+        self.open_zone = None
 
     def datagram_received(self, payload, address):
         request = json.loads(payload)
@@ -66,6 +67,10 @@ class SimulatedController(asyncio.DatagramProtocol):
             elif message["t"] == "status":
                 zone = int(message["mac"][-2:])
                 status = MASTER if zone == 0 else ROOM if zone in (1, 2) else {}
+                if status and self.open_zone is not None:
+                    status = {**status, "VavleAllOn": self.open_zone}
+                if zone == 7:
+                    status = {"RmType": 4, "RmNum": 0, "IntProVer": 2, "VavleAllOn": 7}
                 if zone == 1:
                     status = {**status, "RmType": 6, "RmNum": 1, "MainConProVer": 2}
                 elif zone == 2:
@@ -112,11 +117,64 @@ async def setup_flow(hass):
     )
 
 
+def check_diagnostics(hass, coordinator):
+    """Exercise the platforms and dynamic capabilities on a real HA state machine."""
+    registry = entity_registry.async_get(hass)
+    master = "climate.gree_zone_controller"
+    room = "climate.first_room"
+    status = {
+        **MASTER, "Mod": 1, "TemUnit": 0, "EnSvSt": 1, "HeatSvStTemMax": 3,
+        "CoolSvStTemMin": 2, "HSvStTemMaxFlg": 0, "CSvStTemMinFlg": 0, "AllErr": 0,
+    }
+    coordinator._publish_zone_readback(0, status)
+    for domain, suffix, expected in [
+        ("binary_sensor", "gree_ducted_" + MAC + "_problem", "off"),
+        ("switch", MAC + "_energy_saving", "on"),
+        ("number", MAC + "_energy_saving_heat_max", "19"),
+        ("number", MAC + "_energy_saving_cool_min", "18"),
+    ]:
+        entity = registry.async_get_entity_id(domain, "gree", suffix)
+        assert registry.async_get(entity).device_id == registry.async_get(master).device_id
+        assert hass.states.is_state(entity, expected), hass.states.get(entity)
+    assert "auto" in hass.states.get(master).attributes["hvac_modes"]
+    assert hass.states.get(room).attributes["min_temp"] == 18
+    coordinator._publish_zone_readback(0, {**status, "Mod": 2})
+    assert hass.states.get(room).attributes["max_temp"] == 19
+    for mode, flag, fixed in [(2, "OMod", 8), (3, "LowDeHumi", 12)]:
+        coordinator._publish_zone_readback(0, {**status, "Mod": mode, flag: 1})
+        attrs = hass.states.get(room).attributes
+        assert attrs["fixed_target_celsius"] == fixed
+        assert not attrs["supported_features"] & ClimateEntityFeature.TARGET_TEMPERATURE
+    coordinator._publish_zone_readback(0, MASTER)
+    assert "temperature_lock" not in hass.states.get(room).attributes
+
+
 async def check_auto_mode(hass, coordinator):
     """Master Auto owns room targets, while room Auto only enables the room."""
     master = "climate.gree_zone_controller"
     room = "climate.first_room"
     target = ClimateEntityFeature.TARGET_TEMPERATURE
+    # Exercise HA's service validation as well as the integration. A hidden
+    # Auto option would produce HA's generic unsupported-mode error instead.
+    saving = {**MASTER, "Mod": 1, "EnSvSt": 1}
+    for cached in (0, 1):
+        coordinator._publish_zone_readback(0, {**saving, "EnSvSt": cached})
+        with (
+            patch.object(coordinator.client, "async_get_status", return_value=saving),
+            patch.object(coordinator.client, "async_set_options") as send,
+        ):
+            try:
+                await hass.services.async_call(
+                    "climate", "set_hvac_mode",
+                    {"entity_id": master, "hvac_mode": "auto"}, blocking=True,
+                )
+            except HomeAssistantError as error:
+                assert "Auto is unavailable while Energy saving (Save) is on" in str(error)
+                assert "Turn off Energy saving" in str(error)
+            else:
+                raise AssertionError("Master Auto accepted while Save was active")
+            send.assert_not_awaited()
+            assert hass.states.is_state(master, "cool")
     for code in (5, 0):
         coordinator._publish_zone_readback(0, {**MASTER, "Mod": code})
         assert hass.states.is_state(master, "auto")
@@ -151,7 +209,7 @@ async def check_auto_mode(hass, coordinator):
     coordinator._publish_zone_readback(0, MASTER)
 
 
-async def check_dry_mode(hass, coordinator):
+async def check_fan_modes(hass, coordinator):
     """Verify HA state and fan actions across externally reported mode changes."""
     master = "climate.gree_zone_controller"
 
@@ -161,52 +219,67 @@ async def check_dry_mode(hass, coordinator):
             {"entity_id": master, "fan_mode": speed}, blocking=True,
         )
 
-    for power, mode, expected in [
-        (1, 3, "dry"), (1, 1, "cool"), (1, 2, "heat"), (1, 3, "dry"),
-        (0, 3, "off"), (0, 1, "off"), (1, 4, "fan_only"),
+    async def reject_fan(speed):
+        with patch.object(coordinator, "async_set_zone_options") as command:
+            try:
+                await set_fan(speed)
+            except HomeAssistantError:
+                command.assert_not_awaited()
+                return
+            raise AssertionError(f"Unexpectedly accepted {speed}")
+
+    for power, mode, expected, special in [
+        (1, 3, "dry", {}),
+        (1, 1, "cool", {}),
+        (1, 2, "heat", {"OMod": 1}),
+        (1, 2, "heat", {"OMod": 0}),
+        (1, 1, "cool", {"Demand": 1, "InProtocol": 21}),
+        (1, 5, "auto", {"Demand": 0}),
+        (1, 0, "auto", {}),
+        (1, 3, "dry", {}),
+        (0, 3, "off", {}),
+        (0, 1, "off", {}),
+        (1, 4, "fan_only", {}),
     ]:
-        coordinator._publish_zone_readback(0, {**MASTER, "Pow": power, "Mod": mode})
+        current = {**MASTER, "Pow": power, "Mod": mode, **special}
+        coordinator._publish_zone_readback(0, current)
         state = hass.states.get(master)
         assert state.state == expected, state
         attributes = state.attributes
         fan_supported = attributes["supported_features"] & ClimateEntityFeature.FAN_MODE
-        if expected != "dry":
-            turbo_allowed = expected in ("cool", "heat")
-            assert fan_supported and attributes["fan_modes"] == [
-                mode for mode in FAN_MODES if turbo_allowed or mode != "Turbo"
-            ]
-            assert attributes["fan_mode"] == "Low"
-            with patch.object(coordinator, "async_set_zone_options") as command:
-                await set_fan("Quiet")
-                command.assert_awaited_once_with(0, {"WdSpd": 1, "Quier": 1})
-                command.reset_mock()
-                if turbo_allowed:
-                    await set_fan("Turbo")
-                    command.assert_awaited_once_with(0, {"WdSpd": 6, "Quier": 0})
-                else:
-                    try:
-                        await set_fan("Turbo")
-                    except HomeAssistantError:
-                        command.assert_not_awaited()
-                    else:
-                        raise AssertionError(f"{expected} accepted Turbo")
-            coordinator._publish_zone_readback(
-                0, {**MASTER, "Pow": power, "Mod": mode, "WdSpd": 6}
-            )
-            reported = hass.states.get(master).attributes.get("fan_mode")
-            assert reported == ("Turbo" if turbo_allowed else None)
+        if expected == "dry" or special.get("OMod") or special.get("Demand"):
+            assert not fan_supported
+            assert "fan_modes" not in attributes and "fan_mode" not in attributes
+            if expected == "dry":
+                room = hass.states.get("climate.first_room").attributes
+                assert room["supported_features"] & ClimateEntityFeature.TARGET_TEMPERATURE
+                assert room["temperature"] == 20
+            for speed in ("Low", "Quiet", "Turbo"):
+                await reject_fan(speed)
             continue
-        assert not fan_supported
-        assert "fan_modes" not in attributes and "fan_mode" not in attributes
-        room = hass.states.get("climate.first_room").attributes
-        assert room["supported_features"] & ClimateEntityFeature.TARGET_TEMPERATURE
-        assert room["temperature"] == 20
-        for speed in ("Low", "Quiet", "Turbo"):
-            try:
-                await set_fan(speed)
-            except HomeAssistantError:
-                continue
-            raise AssertionError(f"Dry accepted {speed}")
+
+        turbo_allowed = expected in ("auto", "cool", "heat", "fan_only")
+        quiet_allowed = expected in ("auto", "cool", "heat")
+        assert fan_supported and attributes["fan_modes"] == [
+            speed for speed in FAN_MODES
+            if (speed != "Turbo" or turbo_allowed) and (speed != "Quiet" or quiet_allowed)
+        ]
+        assert attributes["fan_mode"] == "Low"
+        for speed, allowed, changes in [
+            ("Low", True, {"WdSpd": 1, "Quier": 0}),
+            ("Quiet", quiet_allowed, {"WdSpd": 1, "Quier": 1}),
+            ("Turbo", turbo_allowed, {"WdSpd": 6, "Quier": 0}),
+        ]:
+            if allowed:
+                with patch.object(coordinator, "async_set_zone_options") as command:
+                    await set_fan(speed)
+                    command.assert_awaited_once_with(0, changes)
+            else:
+                await reject_fan(speed)
+            coordinator._publish_zone_readback(0, {**current, **changes})
+            reported = hass.states.get(master).attributes.get("fan_mode")
+            assert reported == (speed if allowed else None)
+    coordinator._publish_zone_readback(0, MASTER)
 
 
 async def check_always_open(hass, entity_id):
@@ -307,6 +380,50 @@ async def connect_controller(hass, port):
     )
 
 
+async def automatic_detection(hass, port, controller):
+    """A logical open zone may have no addressable room controller."""
+    controller.supports_discovery = True
+    controller.open_zone = 7
+    flow = await connect_controller(hass, port)
+    assert "Zone 7 · Kitchen_1" in flow["description_placeholders"]["open_zone"]
+    assert "open_zone_name" not in flow["data_schema"].schema
+    assert flow["data_schema"]({})["zones"] == ["1", "2", "9"]
+    configure = hass.config_entries.flow.async_configure
+    flow_id = flow["flow_id"]
+    form = await configure(flow_id, {"zones": ["1"]})
+    assert "always_open" not in form["data_schema"].schema
+    await configure(flow_id, {"name": "Office"})
+    result = await configure(flow_id, {"next_step_id": "finish"})
+    entry = result["result"]
+    registry = entity_registry.async_get(hass)
+    await wait_for(lambda: hass.states.is_state("climate.office", "auto"))
+    sensor = registry.async_get_entity_id("sensor", "gree", f"{MAC}_always_open_zone")
+    await wait_for(lambda: hass.states.is_state(sensor, "Zone 7 · Kitchen_1"))
+    attrs = hass.states.get(sensor).attributes
+    assert attrs["room_name"] == "Kitchen_1" and attrs["controller_discovered"] is False
+    assert registry.async_get(sensor).device_id == registry.async_get("climate.gree_zone_controller").device_id
+    assert len(hass.states.async_all("climate")) == 2
+    assert "off" in hass.states.get("climate.office").attributes["hvac_modes"]
+    options = hass.config_entries.options
+    form = await options.async_init(entry.entry_id)
+    assert "open_zone_name" not in form["data_schema"].schema
+    previous = entry.runtime_data
+    await options.async_configure(
+        form["flow_id"], {"min_temp": 16, "max_temp": 22}
+    )
+    await wait_for(lambda: entry.runtime_data is not previous)
+    await wait_for(lambda: hass.states.is_state(sensor, "Zone 7 · Kitchen_1"))
+    assert hass.states.get(sensor).attributes["room_name"] == "Kitchen_1"
+    controller.open_zone = 1
+    await entry.runtime_data._async_interval_refresh(None)
+    assert hass.states.is_state(sensor, "Zone 1 · Office_2")
+    attrs = hass.states.get(sensor).attributes
+    assert attrs["room_name"] == "Office_2" and attrs["controller_discovered"] is True
+    await check_always_open(hass, "climate.office")
+    assert controller.commands == 0
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
 async def new_controller(hass, port, controller):
     # A timeout or an empty selection must leave manual setup available.
     result = await connect_controller(hass, port)
@@ -315,7 +432,7 @@ async def new_controller(hass, port, controller):
     controller.supports_discovery = True
     flow = await connect_controller(hass, port)
     assert flow["step_id"] == "select_rooms", flow
-    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {})
+    result = await hass.config_entries.flow.async_configure(flow["flow_id"], {"zones": []})
     assert result["step_id"] == "rooms", result
     hass.config_entries.flow.async_abort(flow["flow_id"])
 
@@ -371,28 +488,14 @@ async def new_controller(hass, port, controller):
     assert device.serial_number is None and not device.connections
 
     before = dict(entry.subentries)
-    preview = await setup_flow(hass)
-    assert "preview" in preview["menu_options"]
-    for values, step in [
-        ({"next_step_id": "preview"}, "preview"),
-        ({"controller": entry.entry_id}, "select_rooms"),
-        ({"zones": ["1", "2"]}, "name_room"),
-    ]:
-        preview = await hass.config_entries.flow.async_configure(preview["flow_id"], values)
-        assert preview["step_id"] == step, preview
-    assert suggested_name(preview) == "Office_2"
-    preview = await hass.config_entries.flow.async_configure(
-        preview["flow_id"], {"name": "Preview only", "always_open": False}
-    )
-    assert suggested_name(preview) == "Study_1"
-    end = await hass.config_entries.flow.async_configure(
-        preview["flow_id"], {"name": "Second preview"}
-    )
-    assert end["reason"] == "preview_complete", end
+    second = await setup_flow(hass)
+    assert second["step_id"] == "connect", second
+    hass.config_entries.flow.async_abort(second["flow_id"])
     assert dict(entry.subentries) == before
     assert len(hass.config_entries.async_entries("gree")) == 1
+    check_diagnostics(hass, entry.runtime_data)
     await check_auto_mode(hass, entry.runtime_data)
-    await check_dry_mode(hass, entry.runtime_data)
+    await check_fan_modes(hass, entry.runtime_data)
     await check_always_open(hass, "climate.first_room")
     assert "off" in hass.states.get("climate.second_room").attributes["hvac_modes"]
     await check_room_precision(hass, entry.runtime_data)
@@ -406,10 +509,10 @@ async def new_controller(hass, port, controller):
     reconfigure = await subentries.async_init(
         (entry.entry_id, "zone"), context={"source": "reconfigure", "subentry_id": zone.subentry_id}
     )
-    assert reconfigure["data_schema"]({"name": "Renamed room"})["always_open"] is True
+    assert reconfigure["data_schema"]({"name": "Renamed room", "advanced": {}})["advanced"]["always_open"] is True
     result = await subentries.async_configure(
         reconfigure["flow_id"],
-        {"name": "Renamed room", "temp_sensor": "sensor.example", "always_open": False},
+        {"name": "Renamed room", "temp_sensor": "sensor.example", "advanced": {"always_open": False}},
     )
     assert result["reason"] == "reconfigure_successful", result
     await wait_for(lambda: entry.runtime_data is not previous_coordinator)
@@ -436,7 +539,7 @@ async def new_controller(hass, port, controller):
     )
     add = await subentries.async_init((entry.entry_id, "zone"), context={"source": "user"})
     result = await subentries.async_configure(
-        add["flow_id"], {"zone_id": 2, "name": "Second room", "always_open": True}
+        add["flow_id"], {"zone_id": 2, "name": "Second room", "advanced": {"always_open": True}}
     )
     assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY, result
     await wait_for(lambda: hass.states.is_state("climate.second_room", "auto"))
@@ -510,9 +613,12 @@ async def main():
                  "always_open": True},
             ]
         async with running_hass(directory, configuration) as hass:
-            if scenario == "wizard":
+            if scenario in ("wizard", "automatic"):
                 assert await async_setup_component(hass, "gree", {})
-                await new_controller(hass, port, controller)
+                if scenario == "automatic":
+                    await automatic_detection(hass, port, controller)
+                else:
+                    await new_controller(hass, port, controller)
             elif scenario == "import":
                 entry_id = await stage_import(hass)
                 (directory / "controller_entry").write_text(entry_id)
@@ -530,7 +636,7 @@ async def main():
                 assert not hass.data["gree"].get("coordinators")
                 assert hass.states.get("climate.legacy_room_2") is None
             assert controller.commands == 0
-            assert controller.discoveries == (4 if scenario == "wizard" else 0)
+            assert controller.discoveries == {"wizard": 3, "automatic": 3}.get(scenario, 0)
             print(f"Passed Gree setup scenario: {scenario}")
     finally:
         transport.close()

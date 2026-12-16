@@ -52,8 +52,8 @@ def test_fahrenheit_panel_examples_and_full_round_trip():
     assert encode_setpoint(21, current) == {"StTem": 5, "StFahFlg": 1}
 
 
-def test_fahrenheit_readback_from_gree_plus():
-    """Check every 5001 picker pair independently of our encoder."""
+def test_fahrenheit_writes_and_readback_from_gree_plus():
+    """Check both directions against the 5001 room picker's TempDataFRec."""
     # Ordered by whole °F, starting at 61. Each pair is (StTem, StFahFlg).
     pairs = [
         (0, 0), (1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1), (4, 0),
@@ -62,8 +62,33 @@ def test_fahrenheit_readback_from_gree_plus():
         (13, 0), (13, 1), (14, 0),
     ]
     for fahrenheit, (raw, bit) in zip(range(61, 87), pairs, strict=True):
-        status = {"TemUnit": 1, "StTem": raw, "StFahFlg": bit}
-        assert decode_setpoint(status) == pytest.approx((fahrenheit - 32) * 5 / 9)
+        native = (fahrenheit - 32) * 5 / 9
+        pair = {"StTem": raw, "StFahFlg": bit}
+        assert encode_setpoint(native, {**ROOM, "TemUnit": 1}) == pair
+        assert decode_setpoint({**pair, "TemUnit": 1}) == pytest.approx(native)
+
+
+@pytest.mark.parametrize("fahrenheit,raw", [(61, 0), (68, 4), (77, 9), (86, 14)])
+def test_legacy_fahrenheit_flag_decodes_but_fails_exact_verification(
+    coordinator, fahrenheit, raw
+):
+    master = {**MASTER, "TemUnit": 1}
+    before = {**ROOM, "TemUnit": 1}
+    legacy = {**before, "StTem": raw, "StFahFlg": 1}
+    target = (fahrenheit - 32) * 5 / 9
+    assert decode_setpoint(legacy) == pytest.approx(target)
+    coordinator.client.async_get_status = AsyncMock(
+        side_effect=[master, before, legacy, legacy]
+    )
+    with pytest.raises(exceptions.GreeCommandVerificationError, match="temperature"):
+        asyncio.run(
+            coordinator.async_set_zone_temperature(1, target, minimum=16, maximum=30)
+        )
+    coordinator.client.async_set_options.assert_awaited_once_with(
+        1, {"StTem": raw, "StFahFlg": 0}
+    )
+    assert coordinator.client.async_get_status.await_count == 4
+    assert coordinator.zone_snapshot(1).values == legacy
 
 
 @pytest.mark.parametrize(
@@ -73,7 +98,7 @@ def test_fahrenheit_readback_from_gree_plus():
         (ROOM, 18.5, {"StTem": 2, "StFahFlg": 1}),
         ({**ROOM, "TemUnit": 1}, 18.5, {"StTem": 2, "StFahFlg": 1}),
         ({**ROOM, "TemUnit": 1}, 19, {"StTem": 3, "StFahFlg": 0}),
-        ({**ROOM, "TemUnit": 1}, 20, {"StTem": 4, "StFahFlg": 1}),
+        ({**ROOM, "TemUnit": 1}, 20, {"StTem": 4, "StFahFlg": 0}),
         ({"Pow": 1, "StTem": 4}, 19, {"StTem": 3}),
     ],
 )
@@ -253,4 +278,62 @@ def test_native_target_respects_auto_and_representable_limits(
         asyncio.run(coordinator.async_set_zone_temperature(
             1, target, minimum=minimum, maximum=maximum
         ))
+    coordinator.client.async_set_options.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "extra,expected",
+    [
+        ({"Mod": 1}, (18, 21)),
+        ({"Mod": 3}, (18, 21)),
+        ({"Mod": 2}, (16, 19)),
+        ({"Mod": 4}, (16, 21)),
+        ({"Mod": 1, "EnSvSt": 0}, (16, 21)),
+        ({"Mod": 2, "Pow": 0}, (16, 21)),
+        ({"Mod": 2, "HeatSvStTemMax": 14}, (16, 21)),
+        ({"Mod": 1, "TemUnit": 1, "CSvStTemMinFlg": 1}, ((65 - 32) * 5 / 9, 21)),
+    ],
+)
+def test_active_panel_limits_can_only_narrow_room_range(extra, expected):
+    from staged_gree.room_targets import room_targets
+
+    state = {**MASTER, "EnSvSt": 1, "HeatSvStTemMax": 3, "CoolSvStTemMin": 2, **extra}
+    limits = room_targets(state, 16, 21)
+    assert (limits.minimum, limits.maximum) == pytest.approx(expected)
+    assert limits.reason is None
+
+
+@pytest.mark.parametrize(
+    "extra,reason",
+    [
+        ({"Mod": 2, "OMod": 1}, "Holiday"),
+        ({"Mod": 3, "LowDeHumi": 1}, "Dry"),
+        ({"Mod": 1, "Demand": 1, "InProtocol": 20}, "I-Demand"),
+        ({"Mod": 2, "EnSvSt": 1}, "Cannot read"),
+        ({"Mod": 1, "EnSvSt": 1, "CoolSvStTemMin": 7}, "conflict"),
+        ({"Mod": 3, "EnSvSt": 1, "CoolSvStTemMin": 5}, "between"),
+    ],
+)
+def test_fresh_panel_restriction_prevents_write(coordinator, extra, reason):
+    coordinator._publish_zone_readback(0, MASTER)
+    coordinator.client.async_get_status = AsyncMock(side_effect=[{**MASTER, **extra}, ROOM])
+    with pytest.raises(exceptions.GreeProtocolError, match=reason):
+        asyncio.run(coordinator.async_set_zone_temperature(1, 20, minimum=16, maximum=21))
+    coordinator.client.async_set_options.assert_not_awaited()
+    assert coordinator.master_values == {**MASTER, **extra}
+
+
+def test_demand_at_protocol_21_retains_room_control():
+    from staged_gree.room_targets import room_targets
+
+    assert room_targets({**MASTER, "Mod": 1, "Demand": 1, "InProtocol": 21}).reason is None
+
+
+def test_fresh_save_blocks_auto_and_raw_room_bypass(coordinator):
+    master = {**MASTER, "Mod": 2, "EnSvSt": 1, "HeatSvStTemMax": 3}
+    coordinator.client.async_get_status = AsyncMock(side_effect=[master, master, ROOM])
+    with pytest.raises(exceptions.GreeProtocolError, match="Auto"):
+        asyncio.run(coordinator.async_set_zone_options(0, {"Pow": 1, "Mod": 5}))
+    with pytest.raises(exceptions.GreeProtocolError, match="between"):
+        asyncio.run(coordinator.async_set_zone_options(1, {"StTem": 4, "StFahFlg": 0}))
     coordinator.client.async_set_options.assert_not_awaited()

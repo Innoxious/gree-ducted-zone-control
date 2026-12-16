@@ -200,9 +200,10 @@ def test_partial_command_match_reports_only_unapplied_setting(
     coordinator = make_coordinator(module)
     other_zone = module.ZoneSnapshot({"Pow": 0, "StTem": 3}, consecutive_failures=1)
     coordinator.data = {1: other_zone}
-    partial = {**BASELINE, "WdSpd": 1}
+    cool = {**BASELINE, "Mod": 1}
+    partial = {**cool, "WdSpd": 1}
     coordinator.client.async_get_status = AsyncMock(
-        side_effect=[BASELINE, partial, partial]
+        side_effect=[cool, partial, partial]
     )
     monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
 

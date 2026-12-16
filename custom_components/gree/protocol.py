@@ -24,6 +24,7 @@ from .const import (
     MAX_STATUS_BYTES,
     MAX_STATUS_COLUMNS,
     POLL_GAP_SECONDS,
+    QUERY_REQUEST_TIMEOUT,
     ZONE_REQUIRED_COLUMNS,
 )
 from .exceptions import (
@@ -39,7 +40,7 @@ from .exceptions import (
 # RmType indexes the English preset list for the zone protocol generation.
 # The Wi-Fi firmware version and InProtocol are independent of these fields.
 ROOM_VERSION_COLUMNS = ("IntProVer", "MainConProVer", "SubConProVer")
-ROOM_NAME_COLUMNS = ("RmType", "RmNum", *ROOM_VERSION_COLUMNS)
+ROOM_NAME_COLUMNS = ("RmType", "RmNum", *ROOM_VERSION_COLUMNS, "VavleAllOn")
 ROOM_PRESETS_V1 = (
     "Zone", "Host", "Guest", "Bedroom", "Dining", "Baby", "Study",
     "Coffee", "Hovel", "Playroom", "Kitchen", "Bath", "Hall", "Other",
@@ -49,6 +50,12 @@ ROOM_PRESETS_V2 = (
     "Master Bedroom", "Bedroom", "Nursery", "Guest", "Media", "Gym", "Games",
     "Other",
 )
+
+
+def open_zone_id(values: Mapping[str, Any]) -> int | None:
+    """Only single-digit room designations are understood in plugin 5001."""
+    zone = values.get("VavleAllOn")
+    return zone if type(zone) is int and 1 <= zone <= 9 else None
 
 
 def room_name(zone_id: int, values: Mapping[str, Any]) -> str | None:
@@ -251,22 +258,53 @@ class GreeDuctedClient:
                 rooms.add(zone_id)
         return sorted(rooms)
 
-    async def async_discover_room_names(self) -> dict[int, str | None]:
+    async def async_discover_room_names(
+        self, master_id: int = 0
+    ) -> tuple[dict[int, str | None], set[int]]:
         """Keep every discovered room even if optional naming reads fail."""
-        rooms: dict[int, str | None] = dict.fromkeys(await self.async_discover_rooms())
+        try:
+            room_ids = await self.async_discover_rooms()
+        except GreeError:
+            # Status and sub-device discovery are independent capabilities.
+            master = await self.async_get_status(master_id, ["Pow", "VavleAllOn"])
+            if zone := open_zone_id(master):
+                return {}, {zone}
+            raise
+        rooms: dict[int, str | None] = dict.fromkeys(room_ids)
+        designations: set[int] = set()
         # Bound the extra time spent holding the controller lock during setup.
         try:
             async with asyncio.timeout(5):
+                try:
+                    master = await self.async_get_status(master_id, ["Pow", "VavleAllOn"])
+                except GreeError:
+                    pass
+                else:
+                    if zone := open_zone_id(master):
+                        designations.add(zone)
                 for zone_id in rooms:
                     await asyncio.sleep(POLL_GAP_SECONDS)
                     try:
                         values = await self.async_get_status(zone_id, ROOM_NAME_COLUMNS)
                     except GreeError:
                         continue
+                    if zone := open_zone_id(values):
+                        designations.add(zone)
                     rooms[zone_id] = room_name(zone_id, values)
         except TimeoutError:
             pass
-        return rooms
+        return rooms, designations
+
+    async def async_read_open_zone_name(self, zone_id: int) -> str | None:
+        """A passive outlet may answer status without appearing in subList."""
+        try:
+            async with asyncio.timeout(QUERY_REQUEST_TIMEOUT):
+                values = await self.async_get_status(zone_id, ROOM_NAME_COLUMNS)
+        except (GreeError, TimeoutError):
+            return None
+        if "VavleAllOn" in values and open_zone_id(values) != zone_id:
+            return None
+        return room_name(zone_id, values)
 
     async def async_validate_zone(self, zone_id: int, *, master: bool) -> None:
         """Check that a controller or room provides the expected status fields."""

@@ -12,7 +12,9 @@ from .const import CONF_DUCTED, CONF_MASTER, DATA_YAML_CONTROLLERS, DOMAIN
 from .coordinator import GreeDuctedCoordinator
 from .services import async_setup_services
 
-PLATFORMS = [Platform.CLIMATE]
+PLATFORMS = [
+    Platform.CLIMATE, Platform.SENSOR, Platform.BINARY_SENSOR, Platform.SWITCH, Platform.NUMBER
+]
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:

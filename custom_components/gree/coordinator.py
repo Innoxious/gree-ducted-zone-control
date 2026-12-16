@@ -33,6 +33,14 @@ from .const import (
     ZONE_REQUIRED_COLUMNS,
     ZONE_STATUS_COLUMNS,
 )
+from .energy import (
+    COOL_MIN,
+    ENERGY_FIELDS,
+    HEAT_MAX,
+    EnergySettings,
+    decode_energy,
+    encode_energy_limit,
+)
 from .exceptions import (
     GreeCommandVerificationError,
     GreeCommunicationError,
@@ -41,15 +49,29 @@ from .exceptions import (
     GreeProtocolError,
     GreeTimeoutError,
 )
-from .protocol import GreeDuctedClient, master_mode, wifi_firmware_version
+from .protocol import GreeDuctedClient, master_mode, open_zone_id, wifi_firmware_version
+from .room_targets import room_targets
 from .temperature import decode_setpoint, encode_setpoint, is_bit
 
 _LOGGER = logging.getLogger(__name__)
 
 
-def supports_turbo(power: object, mode: object) -> bool:
-    """Turbo requires a powered master in Cool (1) or Heat (2)."""
-    return type(power) is int and power == 1 and type(mode) is int and mode in (1, 2)
+def fan_change_error(
+    values: Mapping[str, Any], *, turbo: bool = False, quiet: bool = False
+) -> str | None:
+    """Check an explicit fan selection against one master snapshot."""
+    if values.get("OMod") == 1:
+        return "Fan speed cannot be changed during Holiday"
+    if values.get("Demand") == 1:
+        return "Fan speed cannot be changed during I-Demand"
+    if values.get("Pow") and values.get("Mod") == MASTER_MODE_CODES["dry"]:
+        return "Fan speed cannot be changed in Dry mode"
+    mode = master_mode(values) if type(values.get("Pow")) is int else None
+    if turbo and mode not in ("auto", "cool", "heat", "fan_only"):
+        return "Turbo requires active Auto, Cool, Heat or Fan Only mode"
+    if quiet and mode not in ("auto", "cool", "heat"):
+        return "Quiet requires active Auto, Cool or Heat mode"
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +116,12 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
         self._controller_failure_polls = 0
         self._refresh_running = False
         self._stopped = False
+        self.discovered_rooms: set[int] | None = None
+        self._discovery_attempted = False
+        self._named_zone: int | None = None
+        self._panel_name: str | None = None
+        self._name_refresh_at = 0.0
+        self._protected_zones: set[int] = set()
 
     def start(self) -> None:
         """Start one explicit polling timer for this controller."""
@@ -160,11 +188,10 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             return None
         return wifi_firmware_version(values.get("hid"))
 
-    async def async_discover_room_names(self) -> dict[int, str | None]:
-        """Serialize an installer’s read-only discovery with normal polling."""
-        async with self._request_lock:
-            self._check_running()
-            return await self.client.async_discover_room_names()
+    @property
+    def open_zone_name(self) -> str | None:
+        """Never attach a cached panel name to a different outlet."""
+        return self._panel_name if self.open_zone == self._named_zone else None
 
     async def async_validate_room(self, zone_id: int) -> None:
         """Check a proposed room using the active controller's request lock."""
@@ -190,16 +217,29 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
         return next((zone for zone in self._zones.values() if zone.master), None)
 
     @property
-    def master_in_auto(self) -> bool:
+    def master_values(self) -> Mapping[str, Any]:
         """Use the latest published master state for room controls."""
         master = self._master_config()
         snapshot = self.zone_snapshot(master.zone_id) if master else None
-        return snapshot is not None and master_mode(snapshot.values) == "auto"
+        return snapshot.values if snapshot else {}
+
+    @property
+    def master_in_auto(self) -> bool:
+        return master_mode(self.master_values) == "auto"
+
+    @property
+    def open_zone(self) -> int | None:
+        """Report a designation only when the available readings agree."""
+        zones = {
+            zone for snapshot in self.data.values()
+            if not snapshot.consecutive_failures and (zone := open_zone_id(snapshot.values))
+        }
+        return next(iter(zones)) if len(zones) == 1 else None
 
     def zone_always_open(self, zone_id: int) -> bool:
-        """Return the installer's room setting, independent of reported power."""
+        """Manual protection is additive and never applies to the master."""
         config = self._zones[zone_id]
-        return not config.master and config.always_open
+        return not config.master and (config.always_open or zone_id in self._protected_zones)
 
     def zone_available(self, zone_id: int) -> bool:
         """Return availability using validated data and per-zone failures."""
@@ -250,6 +290,29 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
                 if index < len(zone_configs) - 1:
                     await asyncio.sleep(POLL_GAP_SECONDS)
 
+            # Keep protection through missing fields or a partial poll. A complete
+            # poll with a new designation can retire the previous one.
+            zones = {
+                zone for snapshot in updated.values()
+                if (zone := open_zone_id(snapshot.values))
+            }
+            if zones and not any(snapshot.consecutive_failures for snapshot in updated.values()):
+                self._protected_zones = zones
+            if zones and not self._discovery_attempted:
+                self._discovery_attempted = True
+                try:
+                    async with asyncio.timeout(QUERY_REQUEST_TIMEOUT):
+                        self.discovered_rooms = set(await self.client.async_discover_rooms())
+                except (GreeError, TimeoutError):
+                    pass
+            if len(zones) == 1:
+                zone = next(iter(zones))
+                now = asyncio.get_running_loop().time()
+                if self._named_zone != zone or now >= self._name_refresh_at:
+                    self._panel_name = await self.client.async_read_open_zone_name(zone)
+                    self._named_zone = zone
+                    # Pick up panel renames without querying a passive outlet every poll.
+                    self._name_refresh_at = now + (600 if self._panel_name else 120)
             self._record_controller_poll(all_recoverable_failures)
             return updated
 
@@ -350,7 +413,7 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
                 await asyncio.sleep(POLL_GAP_SECONDS)
         raise AssertionError("Unreachable bind retry state")
 
-    async def _async_check_room_target(self) -> int | None:
+    async def _async_check_room_target(self) -> Mapping[str, Any]:
         """Check the actual master mode under the command lock before a setpoint."""
         master = self._master_config()
         # Room-only YAML has no master entity. Read the controller's master
@@ -364,12 +427,61 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             raise GreeProtocolError("Cannot determine the master operating mode")
         if master is not None:
             self._publish_zone_readback(master.zone_id, values)
-        if mode == "auto":
-            raise GreeProtocolError("Master Auto mode controls room temperatures")
+        if reason := room_targets(values).reason:
+            raise GreeProtocolError(reason)
         unit = values.get("TemUnit")
         if "TemUnit" in values and not is_bit(unit):
             raise GreeProtocolError("Unknown controller temperature unit")
-        return unit
+        return values
+
+    @property
+    def energy_settings(self) -> EnergySettings | None:
+        """Show the stored limits before users decide whether to enable Save."""
+        master = self._master_config()
+        if master is None or master.zone_id != 0 or not self.zone_available(0):
+            return None
+        return decode_energy(self.data[0].values)
+
+    async def async_set_energy_saving(self, enabled: bool) -> None:
+        """Toggle Save without resending the stored limits."""
+        if type(enabled) is not bool:
+            raise GreeProtocolError("Energy saving must be on or off")
+        await self._async_set_energy("EnSvSt", int(enabled))
+
+    async def async_set_energy_limit(self, field: str, celsius: float) -> None:
+        """Update one stored Save limit in whole degrees Celsius."""
+        await self._async_set_energy(field, encode_energy_limit(field, celsius))
+
+    async def _async_set_energy(self, field: str, value: int) -> None:
+        """Build and verify the GREE+ master command from one fresh snapshot."""
+        master = self._master_config()
+        if master is None or master.zone_id != 0:
+            raise GreeProtocolError("Energy saving requires the zone 0 master")
+        async with self._request_lock:
+            self._check_running()
+            current = await self._async_poll_zone_with_retry(master)
+            self._publish_zone_readback(master.zone_id, current)
+            if decode_energy(current) is None:
+                raise GreeProtocolError(
+                    "Energy saving requires complete controller settings in Celsius"
+                )
+            if (
+                type(current["Pow"]) is not int
+                or current["Pow"] != 1
+                or type(current["Mod"]) is not int
+                or current["Mod"] not in (1, 2, 3, 4)
+            ):
+                raise GreeProtocolError(
+                    "Energy saving requires active Cool, Heat, Dry or Fan mode"
+                )
+            # The panel accepts individual offsets with Save off. Avoid replaying
+            # a stale peer limit or changing Save as a side effect of an edit.
+            command = {field: value}
+            if current[field] == value:
+                return
+            expected = {key: current[key] for key in ENERGY_FIELDS}
+            expected[field] = value
+            await self._async_write_verified(master, command, expected)
 
     async def async_set_controller_unit(self, zone_id: int, unit: int) -> None:
         """Change the wall panel unit only on an explicit master request."""
@@ -396,7 +508,9 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             raise GreeProtocolError("Only rooms support target temperatures")
         async with self._request_lock:
             self._check_running()
-            master_unit = await self._async_check_room_target()
+            master = await self._async_check_room_target()
+            master_unit = master.get("TemUnit")
+            limits = room_targets(master, minimum, maximum)
             current = await self._async_poll_zone_with_retry(config)
             if current["Pow"] != 1:
                 self._publish_zone_readback(zone_id, current)
@@ -411,9 +525,10 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             # can describe different encodings. Wait for consistent status.
             if master_unit is not None and master_unit != current.get("TemUnit", 0):
                 raise GreeProtocolError("Controller and room temperature units disagree")
+            limits.check(celsius)
             command = encode_setpoint(celsius, current)
             represented = decode_setpoint({**current, **command})
-            if represented is None or not minimum <= represented <= maximum:
+            if represented is None or not limits.minimum <= represented <= limits.maximum:
                 raise GreeProtocolError("Rounded target would exceed the room limits")
             expected = dict(command)
             if "TemUnit" in current:
@@ -444,38 +559,48 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
         async with self._request_lock:
             self._check_running()
             if "StTem" in changes:
-                await self._async_check_room_target()
+                master = await self._async_check_room_target()
             current = await self._async_poll_zone_with_retry(config)
             if not config.master:
-                if always_open and changes.get("Pow", current["Pow"]) != 1:
+                if self.zone_always_open(zone_id) and changes.get("Pow", current["Pow"]) != 1:
                     self._publish_zone_readback(zone_id, current)
+                    if "Pow" in changes:
+                        raise GreeProtocolError("Cannot turn off an always-open room")
                     raise GreeProtocolError("Always-open room did not report power on")
                 if "StTem" in changes and (
                     ("StFahFlg" in current) != ("StFahFlg" in changes)
                     or (current.get("TemUnit") == 1 and "StFahFlg" not in changes)
                 ):
                     raise GreeProtocolError("Incomplete or unsupported room setpoint pair")
+                if "StTem" in changes:
+                    target = decode_setpoint({**current, **changes})
+                    if target is None or master.get("TemUnit", 0) != current.get("TemUnit", 0):
+                        raise GreeProtocolError("Invalid room temperature or unit")
+                    room_targets(master).check(target)
                 await self._async_write_verified(config, changes, changes)
                 return
 
+            if changes.get("Mod") == MASTER_MODE_CODES["auto"] and current.get("EnSvSt") == 1:
+                self._publish_zone_readback(zone_id, current)
+                raise GreeProtocolError(
+                    "Auto is unavailable while Energy saving (Save) is on. "
+                    "Turn off Energy saving on the controller, then select Auto."
+                )
             merged = dict(current)
             merged.update(changes)
 
             # Recheck under the lock in case the wall controller changed mode.
             # Full master packets carry fan fields even for power-only commands.
             if changes.keys() & {"WdSpd", "Quier"}:
-                if any(
-                    state["Pow"] and state["Mod"] == MASTER_MODE_CODES["dry"]
-                    for state in (current, merged)
-                ):
-                    self._publish_zone_readback(zone_id, current)
-                    raise GreeProtocolError("Fan speed cannot be changed in Dry mode")
-                if changes.get("WdSpd") == TURBO_SPEED and not all(
-                    supports_turbo(state["Pow"], state["Mod"])
-                    for state in (current, merged)
-                ):
-                    self._publish_zone_readback(zone_id, current)
-                    raise GreeProtocolError("Turbo requires active Cool or Heat mode")
+                for state in (current, merged):
+                    error = fan_change_error(
+                        state,
+                        turbo=changes.get("WdSpd") == TURBO_SPEED,
+                        quiet=bool(changes.get("Quier")),
+                    )
+                    if error:
+                        self._publish_zone_readback(zone_id, current)
+                        raise GreeProtocolError(error)
 
             command = {field: merged[field] for field in command_fields}
             await self._async_write_verified(config, command, changes)
@@ -501,7 +626,7 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
                 for field, value in expected.items()
                 if readback.get(field) != value
                 or (
-                    field in ("StTem", "StFahFlg", "TemUnit")
+                    field in ("StTem", "StFahFlg", *ENERGY_FIELDS)
                     and type(readback.get(field)) is not int
                 )
             ]
@@ -516,6 +641,11 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             "StTem": "target temperature",
             "StFahFlg": "target temperature",
             "TemUnit": "controller temperature unit",
+            "EnSvSt": "energy saving",
+            HEAT_MAX: "energy saving heating limit",
+            COOL_MIN: "energy saving cooling and drying limit",
+            "HSvStTemMaxFlg": "energy saving heating limit flag",
+            "CSvStTemMinFlg": "energy saving cooling and drying limit flag",
         }
         settings = ", ".join(dict.fromkeys(labels[field] for field in mismatched))
         raise GreeCommandVerificationError(
@@ -539,6 +669,8 @@ class GreeDuctedCoordinator(DataUpdateCoordinator[dict[int, ZoneSnapshot]]):
             try:
                 values = await self.client.async_get_status(config.zone_id, columns)
                 self.client.require_columns(values, required)
+                if zone := open_zone_id(values):
+                    self._protected_zones.add(zone)
                 return values
             except GreeCommunicationError:
                 if attempt >= POLL_RETRIES:

@@ -9,19 +9,23 @@ Existing climate entities keep their unique IDs. The default room limits remain
   The allowed range is 16–30°C in half-degree steps. Existing temperatures
   outside the new limits remain visible. The integration sends no changes
   when you edit the limits.
-- Edit each room that the wall controller designates as **Always open**.
-  The integration cannot detect that designation reliably. The option blocks
-  close requests from Home Assistant and defaults to off.
+- Check the **Always-open zone** diagnostic sensor on the master device.
+  Home Assistant blocks closing a matching room. A panel zone without a
+  discovered room controller appears on the sensor without a new climate
+  entity. Existing manual protections remain active. For unsupported panels,
+  edit the room and use **Advanced settings** to enable manual protection.
 - Check automations that use Auto or Turbo. Master Auto controls room
   temperatures, so Home Assistant hides the target controls and rejects
   setpoint writes in that mode. Room Auto still means enabled. Turbo requires
-  active Cool or Heat. Mode changes do not restore saved temperatures.
+  active Auto, Cool, Heat or Fan Only. Mode changes do not restore saved
+  temperatures.
 
 ## New capabilities
 
-- Setup and the read-only discovery preview suggest editable room names
+- Setup preselects all discovered rooms and suggests editable names
   using both generations of GREE+ presets. Existing room names are preserved.
-  Manual entry remains available.
+  The always-open diagnostic shows the panel name and zone number even
+  for a passive outlet. Manual entry remains available if the name is missing.
 - Compatible controllers support half-degree Celsius and whole-degree
   Fahrenheit targets. The integration verifies both parts of each setpoint.
   If rounding would exceed a configured limit, choose a nearby value inside
@@ -31,7 +35,16 @@ Existing climate entities keep their unique IDs. The default room limits remain
   The new `gree.set_controller_temperature_unit` action changes the physical
   panel for all rooms. Use Home Assistant's own display preferences if you
   only want to change how temperatures appear in the app.
-- Routine polling requests five fields per address every 30 seconds.
+- The master device exposes native Save and two independent stored limits.
+  Active limits narrow the allowed Home Assistant range for Heat, Cool and
+  Dry. If Save blocks master Auto, Home Assistant explains how to turn it
+  off. See the
+  [energy saving guide](../README.md#energy-saving-and-panel-modes).
+- Quiet requires active Auto, Cool or Heat. Holiday and I-Demand restrict
+  fan changes. Holiday and low-temperature Dry show the fixed room target.
+- The controller fault indicator uses the existing master poll.
+- Fahrenheit writes use the GREE+ flag values at 61, 68, 77 and 86°F.
+- Routine polling requests 16 master fields and six per room every 30 seconds.
   Room power changes send only power. Commands continue to use verified
   readback without automatic replay.
 

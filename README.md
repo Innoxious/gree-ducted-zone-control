@@ -40,10 +40,11 @@ Compatibility may vary with the Wi-Fi module and firmware.
   recheck when necessary and clear errors if a requested setting does not stick.
 - Validation of returned column names and values, including omitted properties.
 - Master power, Auto/Cool/Heat/Dry/Fan Only modes, and eight fan settings.
-  In Dry mode, Home Assistant hides the fan controls and the integration rejects
-  speed changes, including Quiet and Turbo. Enabled rooms retain temperature
-  control. Fan controls return automatically when you leave Dry, including
-  when you turn the master off to preselect a ventilation speed.
+  Quiet requires active Auto, Cool or Heat. Turbo works in active Auto,
+  Cool, Heat and Fan Only. Dry, Holiday and I-Demand block fan changes. Ordinary fan speeds
+  can be preselected with the master off.
+- Native energy saving, independent heating and cooling limits, a controller
+  fault indicator and an always-open zone diagnostic.
 - Room enablement and half-degree Celsius targets within configurable limits.
 - Optional external Home Assistant temperature sensor for each zone.
 - AES-ECB and AES-GCM implementations. Live validation has covered AES-ECB;
@@ -88,13 +89,16 @@ before replacing it.
 2. Open **Settings → Devices & services → Add integration** and select **Gree
    Ducted Zone Control**. Enter the module IP or hostname. The wizard can
    look up the MAC address or accept it manually.
-3. Choose the detected rooms you want to control, then name each one. If
+3. All detected rooms start selected. Deselect any you want to skip. If
    the controller reports a known preset, the wizard selects the matching
    GREE+ name list automatically and suggests a name such as **Office_2**.
    You can edit the suggestion. Unknown presets use **Zone N**. If discovery
    is unavailable, use **Add a room** and enter the number from the wall
-   controller. A Home Assistant temperature sensor is optional. Mark
-   **Always open** only for rooms designated that way on the panel. Select
+   controller. A Home Assistant temperature sensor is optional. If the panel
+   designates an always-open zone without a discovered room controller,
+   the wizard reads its panel name directly and offers a manual fallback
+   if that fails. If detection is unavailable, mark **Always open**
+   manually for rooms designated that way on the panel. Select
    **Finish setup** when ready.
 4. Verify that **Devices & services** shows one master climate entity and one
    per room you added. The master sets heating, cooling and fan speed. Room
@@ -104,13 +108,6 @@ Use the integration’s room controls under **Devices & services** to add or
 edit rooms later. The controller setup form has an **Advanced connection
 settings** section for custom UDP ports and encryption settings.
 
-### Preview discovery on an existing controller
-
-Go to **Settings → Devices & services → Add integration → Gree Ducted Zone
-Control → Preview room discovery**. Choose your configured controller, select
-rooms and try naming them. The preview reads the controller and discards the
-form entries. Use the existing integration’s room controls for permanent edits.
-
 ### Configure room controls
 
 - Set the controller's minimum and maximum room targets during setup or use
@@ -118,14 +115,24 @@ form entries. Use the existing integration’s room controls for permanent edits
   Choose limits between 16 and 30°C in 0.5°C steps. They apply to all rooms
   on that controller. Changing limits sends no temperature commands. A target
   set on the panel outside your limits still appears in Home Assistant.
-- **Always open** prevents closing the room through this integration. You can
-  change it by editing the room. It defaults to off because the protocol
-  doesn't reliably identify protected rooms. Checking it does not open a
-  damper or change the wall panel's configuration.
+- The master device’s **Always-open zone** diagnostic sensor shows the panel
+  number and name, for example **Zone 7 · Kitchen_1**. Attributes include the source,
+  whether a room controller was discovered and the room name when configured.
+  Discovery runs once per load when a designation is available. A failed
+  discovery leaves the controller status unknown. An unlisted zone gets
+  no climate entity. The panel name refreshes every ten minutes. If the
+  panel cannot supply a name, enter one under **Configure**.
+- The integration blocks closing a matching room, including through automations.
+  It continues to report actual power and leaves master power independent.
+  Detection supports zone numbers 1–9. Missing or conflicting readings give
+  an unknown sensor state. Conflicting candidates remain protected. Edit a
+  room under **Advanced settings** to add manual protection when needed.
+  Existing manual settings still apply, including in YAML. Changing protection
+  sends no command. The diagnostic sensor requires a wizard or imported entry.
 - To check the Wi-Fi module firmware, open the master device in Home Assistant.
   The wizard-based integration reads the version at setup when available.
   YAML users can query `hid` with the read-only action below.
-- **Turbo** requires the master to be on in Cool or Heat. Other fan settings
+- **Turbo** requires active Auto, Cool, Heat or Fan Only. Ordinary speeds
   remain selectable while off. In Dry the controller manages the fan.
 - For a deliberate change to the wall panel's unit, use
   `gree.set_controller_temperature_unit` on the master. This affects every
@@ -199,6 +206,30 @@ Add one entry per configured room zone; only the master uses `master: true`.
 Keep controller-level options consistent across entries. The shared coordinator
 uses the timeout and optional encryption key from the first entry it loads.
 
+## Energy saving and panel modes
+
+On the controller device, **Energy saving** switches the wall panel's Save
+function on or off. The two number controls store a heating ceiling and a
+cooling floor (also used in Dry) in whole degrees from 16–30°C. You can edit
+the stored values while Save is off. Changes require the panel to use Celsius
+and the master to be running in Cool, Heat, Dry or Fan Only. The controls are
+unavailable if any required Save fields are missing. Master Auto remains visible. If you select it
+while Save is active, Home Assistant explains how to turn off Energy saving
+and leaves the current mode and limits unchanged. Room Auto still enables
+the room.
+
+With Save active, room controls use the overlap between the panel limit for
+the current mode and the Home Assistant limits (default 16–21°C). If there is
+no overlap, adjust either limit to restore temperature control. Changing the
+Home Assistant limits alone never writes to the controller.
+
+**Controller fault** reports a general problem. Panel features such as
+Holiday, low-temperature Dry and I-Demand may be disabled on this model.
+Their status flags are used internally to respect panel restrictions.
+Rooms expose `temperature_lock` and, where applicable, `fixed_target_celsius`
+when the panel controls their temperature. No room setpoint is replayed
+when the lock clears.
+
 ## Known limitations
 
 - Native room temperatures were not returned by the tested ducted controller's
@@ -214,7 +245,7 @@ uses the timeout and optional encryption key from the first entry it loads.
   controls are not implemented. Some legacy helper options remain accepted in
   YAML solely for configuration compatibility.
 - A returned raw property does not establish that the physical unit has the
-  corresponding feature. Diagnostic readings do not create sensor entities.
+  corresponding feature. Raw diagnostic queries do not create sensor entities.
 - The offline tests cover protocol parsing, crypto, recovery, action routing,
   and request isolation using small HA interface fakes. They do not emulate
   the full HA lifecycle or establish physical HVAC behavior.
@@ -253,8 +284,8 @@ raw values into climate state, alter availability, write device properties,
 or scan all known names automatically. No property-query-all action is included.
 
 Status reads are split at 20 columns or 512 bytes of serialized inner JSON,
-whichever comes first. Routine polls request five fields per address. Each room
-still needs its own power reading.
+whichever comes first. Routine polls request 16 master fields and six fields
+per room. Each room still needs its own power reading.
 Limits are conservative defaults; the integration never deliberately probes
 larger requests at startup.
 
@@ -262,7 +293,8 @@ larger requests at startup.
 
 Every control command is sent once. Its status readback is compared with the
 settings explicitly requested: power, operating mode, fan speed, quiet mode, or
-zone target temperature. Unrelated fields can change without causing an error.
+zone target temperature. Save commands also verify both stored limits, their
+flags, the panel unit and the Save switch.
 For example, on a Celsius controller a 20.5°C target corresponds to
 `StTem=4` and `StFahFlg=1`.
 

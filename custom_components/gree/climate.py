@@ -61,15 +61,15 @@ from .const import (
     DEFAULT_TIMEOUT,
     DOMAIN,
     FAN_MODES,
-    FAN_MODES_WITHOUT_TURBO,
     MASTER_MODE_CODES,
     TURBO_SPEED,
 )
 from .configuration import controller_mac, make_client, zone_config
-from .coordinator import GreeDuctedCoordinator, ZoneSnapshot, supports_turbo
+from .coordinator import GreeDuctedCoordinator, ZoneSnapshot, fan_change_error
 from .protocol import master_mode
 from .limits import target_limit, target_limits
 from .exceptions import GreeCommunicationError, GreeError
+from .room_targets import TargetRange, room_targets
 from .temperature import decode_setpoint, is_bit
 
 _LOGGER = logging.getLogger(__name__)
@@ -239,16 +239,40 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         self._attr_unique_id = f"climate.gree_{mac}_{zone_id}"
         self._zone_id = zone_id
         self._master = master
-        self._always_open = coordinator.zone_always_open(zone_id)
-        self._attr_min_temp = DEFAULT_MIN_TEMP if master else min_temp
-        self._attr_max_temp = DEFAULT_MAX_TEMP if master else max_temp
+        self._configured_min = DEFAULT_MIN_TEMP if master else min_temp
+        self._configured_max = DEFAULT_MAX_TEMP if master else max_temp
         self._configured_step = target_temperature_step
         self._temp_sensor_entity_id = temp_sensor_entity_id
         self._disable_available_check = disable_available_check
         self._external_temperature: float | None = None
 
-        if master:
-            self._attr_hvac_modes = [
+    @property
+    def _always_open(self) -> bool:
+        return self.coordinator.zone_always_open(self._zone_id)
+
+    @property
+    def _targets(self) -> TargetRange:
+        return room_targets(
+            {} if self._master else self.coordinator.master_values,
+            self._configured_min,
+            self._configured_max,
+        )
+
+    @property
+    def min_temp(self) -> float:
+        return self._targets.minimum
+
+    @property
+    def max_temp(self) -> float:
+        return self._targets.maximum
+
+    @property
+    def hvac_modes(self) -> list[HVACMode]:
+        """Reflect changes to the panel designation after each poll."""
+        if self._master:
+            # HA validates against this list before dispatch. Keep Auto listed
+            # so the fresh Save check can explain why a request was blocked.
+            return [
                 HVACMode.AUTO,
                 HVACMode.COOL,
                 HVACMode.HEAT,
@@ -256,10 +280,7 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
                 HVACMode.FAN_ONLY,
                 HVACMode.OFF,
             ]
-        elif self._always_open:
-            self._attr_hvac_modes = [HVACMode.AUTO]
-        else:
-            self._attr_hvac_modes = [HVACMode.OFF, HVACMode.AUTO]
+        return [HVACMode.AUTO] if self._always_open else [HVACMode.OFF, HVACMode.AUTO]
 
     async def async_setup_controller_device(self, entry_id: str) -> None:
         """Cache controller details on the master before HA registers it."""
@@ -288,8 +309,8 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
     @property
     def native_target_temperature(self) -> float | None:
         """Return the decoded zone setpoint."""
-        if self._master or self.coordinator.master_in_auto:
-            return None
+        if self._master or self._targets.reason:
+            return self._targets.fixed
         snapshot = self._snapshot()
         return decode_setpoint(snapshot.values) if snapshot else None
 
@@ -310,8 +331,13 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         return DEFAULT_TARGET_TEMP_STEP
 
     @property
-    def extra_state_attributes(self) -> dict[str, str] | None:
+    def extra_state_attributes(self) -> dict[str, str | float] | None:
         """Report the panel unit independently of HA's display preference."""
+        if not self._master and (reason := self._targets.reason):
+            attrs: dict[str, str | float] = {"temperature_lock": reason}
+            if self._targets.fixed is not None:
+                attrs["fixed_target_celsius"] = self._targets.fixed
+            return attrs
         unit = self._value("TemUnit")
         if self._master and is_bit(unit):
             return {"controller_temperature_unit": "Fahrenheit" if unit else "Celsius"}
@@ -326,14 +352,20 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         mode = master_mode(snapshot.values) if snapshot is not None else None
         return HVACMode(mode) if mode is not None else HVACMode.OFF
 
+    def _fan_change_error(self, fan_mode: str | None = None) -> str | None:
+        snapshot = self._snapshot()
+        return fan_change_error(
+            snapshot.values if snapshot else {},
+            turbo=fan_mode == "Turbo",
+            quiet=fan_mode == "Quiet",
+        )
+
     @property
     def fan_modes(self) -> list[str] | None:
         """Allow ordinary fan preselection while off, including after Dry."""
-        if not self._master or self.hvac_mode == HVACMode.DRY:
+        if not self._master or self._fan_change_error():
             return None
-        if supports_turbo(self._value("Pow"), self._value("Mod")):
-            return FAN_MODES
-        return FAN_MODES_WITHOUT_TURBO
+        return [mode for mode in FAN_MODES if not self._fan_change_error(mode)]
 
     @property
     def fan_mode(self) -> str | None:
@@ -343,7 +375,7 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
             return None
         quiet = self._value("Quier")
         if isinstance(quiet, (int, float)) and quiet >= 1:
-            return "Quiet"
+            return "Quiet" if "Quiet" in modes else None
         speed = self._value("WdSpd")
         if isinstance(speed, int) and 0 <= speed <= TURBO_SPEED:
             mode = FAN_MODES[speed]
@@ -356,7 +388,7 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
         if not self._always_open:
             features |= ClimateEntityFeature.TURN_ON | ClimateEntityFeature.TURN_OFF
         if not self._master:
-            if not self.coordinator.master_in_auto:
+            if not self._targets.reason:
                 features |= ClimateEntityFeature.TARGET_TEMPERATURE
             return features
         if self.fan_modes is not None:
@@ -401,7 +433,7 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
             )
         try:
             await self.coordinator.async_set_zone_temperature(
-                self._zone_id, temperature, minimum=self.min_temp, maximum=self.max_temp
+                self._zone_id, temperature, minimum=self._configured_min, maximum=self._configured_max
             )
         except GreeCommunicationError:
             raise HomeAssistantError("Unable to reach the Gree controller") from None
@@ -411,7 +443,7 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
             ) from err
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
-        if hvac_mode not in self._attr_hvac_modes:
+        if hvac_mode not in self.hvac_modes:
             raise HomeAssistantError(f"Unsupported HVAC mode: {hvac_mode}")
         if hvac_mode == HVACMode.OFF:
             await self._async_command({"Pow": 0})
@@ -424,11 +456,8 @@ class GreeDuctedClimate(CoordinatorEntity[GreeDuctedCoordinator], ClimateEntity)
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         if not self._master or fan_mode not in FAN_MODES:
             raise HomeAssistantError(f"Unsupported fan mode: {fan_mode}")
-        modes = self.fan_modes
-        if modes is None:
-            raise HomeAssistantError("Fan speed cannot be changed in Dry mode")
-        if fan_mode not in modes:
-            raise HomeAssistantError("Turbo requires active Cool or Heat mode")
+        if error := self._fan_change_error(fan_mode):
+            raise HomeAssistantError(error)
         if fan_mode == "Quiet":
             await self._async_command({"WdSpd": 1, "Quier": 1})
         else:

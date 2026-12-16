@@ -18,6 +18,8 @@ CONF_DISABLE_AVAILABLE_CHECK = "disable_available_check"
 CONF_MAX_ONLINE_ATTEMPTS = "max_online_attempts"
 CONF_ZONE_ID = "zone_id"
 CONF_MASTER = "master"
+CONF_OPEN_ZONE_NAME = "open_zone_name"
+CONF_OPEN_ZONE_ID = "open_zone_id"
 CONF_ALWAYS_OPEN = "always_open"
 CONF_DUCTED = "ducted_zone_control"
 ZONE_SUBENTRY = "zone"
@@ -65,13 +67,16 @@ FAN_MODES = [
     "Turbo",
     "Quiet",
 ]
-FAN_MODES_WITHOUT_TURBO = [mode for mode in FAN_MODES if mode != "Turbo"]
 TURBO_SPEED = FAN_MODES.index("Turbo")
 
 # Each sub-unit needs its own Pow read. Include the room's mode, setpoint
 # and precision together so a separate gateway request is unnecessary.
-MASTER_STATUS_COLUMNS = ("Pow", "Mod", "WdSpd", "Quier", "TemUnit")
-ZONE_STATUS_COLUMNS = ("Pow", "Mod", "StTem", "StFahFlg", "TemUnit")
+MASTER_STATUS_COLUMNS = (
+    "Pow", "Mod", "WdSpd", "Quier", "TemUnit", "VavleAllOn",
+    "EnSvSt", "HeatSvStTemMax", "CoolSvStTemMin", "CSvStTemMinFlg", "HSvStTemMaxFlg",
+    "AllErr", "OMod", "LowDeHumi", "Demand", "InProtocol",
+)
+ZONE_STATUS_COLUMNS = ("Pow", "Mod", "StTem", "StFahFlg", "TemUnit", "VavleAllOn")
 
 # Keep core controls available when firmware omits optional columns.
 MASTER_REQUIRED_COLUMNS = frozenset({"Pow", "Mod", "WdSpd", "Quier"})
